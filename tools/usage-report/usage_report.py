@@ -166,14 +166,18 @@ def fallback_project(path, label_maps):
     return project_label(path)
 
 
-def resolve_project(path, git_resolver, label_maps=()):
-    common_dir = git_resolver(path)
-    if not common_dir:
-        return fallback_project(path, label_maps)
+def project_from_common_dir(common_dir):
     common_dir = common_dir.replace('\\', '/').rstrip('/')
     if common_dir.endswith('/.git'):
         return common_dir[:-5].rsplit('/', 1)[-1]
     return common_dir.rsplit('/', 1)[-1].removesuffix('.git')
+
+
+def resolve_project(path, git_resolver, label_maps=()):
+    common_dir = git_resolver(path)
+    if not common_dir:
+        return fallback_project(path, label_maps)
+    return project_from_common_dir(common_dir)
 
 
 def tokens(record, fields):
@@ -264,10 +268,14 @@ def stream_session(lines):
     return None
 
 
+def valid_ledger_text(value):
+    return isinstance(value, str) and bool(value) and '\0' not in value
+
+
 def scan_ledger(path, transcript_sessions, git_resolver, label_maps=()):
     sessions = {}
     coverage = dict(ledger_lines=0, streams_found=0, sessions_added=0,
-                    bad_lines=0, missing_streams=0)
+                    bad_lines=0, missing_streams=0, child_id_fields=0, repo_fields=0)
     if path is None:
         return sessions, coverage
     with path.open(encoding='utf-8-sig', errors='replace') as lines:
@@ -277,22 +285,34 @@ def scan_ledger(path, transcript_sessions, git_resolver, label_maps=()):
                 record = json.loads(line)
             except ValueError:
                 record = None
-            if not isinstance(record, dict) or not all(
-                isinstance(record.get(key), str) and record[key] and '\0' not in record[key]
-                for key in ('out', 'workdir')
-            ):
+            if not isinstance(record, dict):
                 coverage['bad_lines'] += 1
                 continue
-            stream_path = Path(record['out']) / 'stream.jsonl'
-            try:
-                with stream_path.open(encoding='utf-8-sig', errors='replace') as stream:
-                    coverage['streams_found'] += 1
-                    session = stream_session(stream)
-            except (OSError, UnicodeError):
-                coverage['missing_streams'] += 1
+            session = record.get('child_session_id')
+            repo = record.get('repo')
+            has_child_id = valid_ledger_text(session)
+            has_repo = valid_ledger_text(repo) and (
+                repo.startswith(('/', '\\\\')) or re.match(r'^[A-Za-z]:[/\\]', repo) is not None
+            )
+            if (not (has_child_id or valid_ledger_text(record.get('out')))
+                    or not (has_repo or valid_ledger_text(record.get('workdir')))):
+                coverage['bad_lines'] += 1
                 continue
+            # Count source choices for valid records, including duplicates and transcript matches.
+            coverage['child_id_fields'] += has_child_id
+            coverage['repo_fields'] += has_repo
+            if not has_child_id:
+                stream_path = Path(record['out']) / 'stream.jsonl'
+                try:
+                    with stream_path.open(encoding='utf-8-sig', errors='replace') as stream:
+                        coverage['streams_found'] += 1
+                        session = stream_session(stream)
+                except (OSError, UnicodeError):
+                    coverage['missing_streams'] += 1
+                    continue
             if session and session not in transcript_sessions and session not in sessions:
-                sessions[session] = resolve_project(record['workdir'], git_resolver, label_maps)
+                sessions[session] = (project_from_common_dir(repo) if has_repo else
+                                     resolve_project(record['workdir'], git_resolver, label_maps))
     coverage['sessions_added'] = len(sessions)
     return sessions, coverage
 
@@ -539,7 +559,8 @@ def markdown(report, top):
         f"GPT-build ledger: {ledger['ledger_lines']:,} ledger lines, "
         f"{ledger['streams_found']:,} streams found, {ledger['sessions_added']:,} sessions added. "
         f"Bad ledger lines: {ledger['bad_lines']:,}; missing or unreadable streams: "
-        f"{ledger['missing_streams']:,}.",
+        f"{ledger['missing_streams']:,}. Launcher fields: {ledger['child_id_fields']:,} child_session_id, "
+        f"{ledger['repo_fields']:,} repo.",
         '## Warnings',
         '\n'.join(f'- {warning}' for warning in report['warnings']) or 'None.',
         '## Gateway totals by host and family',

@@ -45,15 +45,20 @@ reports. The summary and reports include gateway rows read and rows outside the 
   gives its label. Undated records rank last; ties use sorted file order, then line order.
   The transcript folder name is used only if no scanned record for the session has a `cwd`.
 - `--gpt-build-ledger PATH` optionally adds session attributions not already in the transcripts.
-  The JSONL ledger supplies `out` and `workdir`; the first top-level session ID string in
-  `<out>/stream.jsonl` maps to the project of `workdir`. Coverage counts ledger lines, streams
-  found, sessions added, bad ledger lines, and missing or unreadable streams.
+  A valid `child_session_id` takes precedence over reading the first top-level session ID
+  string in `<out>/stream.jsonl`. Independently, a valid absolute `repo` (the Git common
+  directory) supplies the project name without a Git call; otherwise the report resolves
+  `workdir`. Old records use both fallbacks. The ledger's `session_id`, `project`, and `host`
+  are not used for attribution. Transcripts take precedence, and the first ledger record
+  for a session wins. Coverage includes launcher fields selected per valid record; stream
+  counts cover only legacy reads.
 - Transcript cwds and ledger workdirs are resolved to the shared Git repository name when
   available, so worktrees use the main project label. The report caches Git results per path
   and ignores inherited `GIT_*` variables during resolution. Deleted worktrees cannot be
   resolved by Git and use the fallback rules: a `<project>-wt/` component with a child maps to
   `<project>`, `/.feng-memory/worktrees/` maps to `Obsidian-Vault`, and other paths use the
-  existing path-based label. Pass `--no-git-resolve` to use fallback labels only.
+  existing path-based label. Pass `--no-git-resolve` to skip Git calls and use fallback
+  labels for paths; a valid ledger `repo` still supplies the project name.
 - Repeat `--label-map 'REGEX=LABEL'` to override fallback labels (for example,
   `--label-map 'claude-bot-wt/wt-inbox=Inbox'`). The first Python regex search that matches
   wins, before the built-in rules. Paths use `/` separators and keep their original case.
@@ -69,7 +74,8 @@ reports. The summary and reports include gateway rows read and rows outside the 
   window start are not scanned, even for session attribution. Token counts still
   use only records inside the window.
 - GPT-build children keep no transcript (`--no-session-persistence`); attribution
-  relies on the ledger and on the `out` folder still existing with its stream.
+  relies on the ledger. Records without a usable `child_session_id` also need the
+  `out` folder and its stream.
 - The cross-check is gateway divided by GPT transcript usage for transcript-matched
   sessions only. A zero transcript denominator is `null` in JSON and `n/a` in Markdown.
   Workload counts are per row, broken down by launcher and attribution source.

@@ -407,7 +407,8 @@ def test_f2_ledger_attribution_and_coverage(tmp_path):
     assert report.main(args, git_resolver=git_resolver) == 0
     data = json.loads(results.read_text(encoding='utf-8'))
     assert data['ledger_coverage'] == dict(ledger_lines=7, streams_found=4, sessions_added=1,
-                                           bad_lines=2, missing_streams=1)
+                                           bad_lines=2, missing_streams=1,
+                                           child_id_fields=0, repo_fields=0)
     workloads = {row['project']: row for row in data['gpt_workload']}
     mixed = workloads['claude-bot']
     assert mixed['attribution_rows'] == {'transcript': 1, 'gpt-build-ledger': 2, 'none': 0}
@@ -416,7 +417,8 @@ def test_f2_ledger_attribution_and_coverage(tmp_path):
     cross, = data['cross_check']
     assert cross['gateway']['input'] == 1000 and cross['transcripts']['input'] == 2
     rendered = md.read_text(encoding='utf-8')
-    assert '7 ledger lines, 4 streams found, 1 sessions added' in rendered
+    assert ('7 ledger lines, 4 streams found, 1 sessions added. Bad ledger lines: 2; '
+            'missing or unreadable streams: 1. Launcher fields: 0 child_session_id, 0 repo.') in rendered
     assert '| transcript | gpt-build-ledger | none |' in rendered
     assert '| none: 3 | 1 | 2 | 0 |' in rendered
 
@@ -424,6 +426,76 @@ def test_f2_ledger_attribution_and_coverage(tmp_path):
     data = json.loads(results.read_text(encoding='utf-8'))
     assert [row['project'] for row in data['gpt_by_project']] == [
         'ledger', 'transcript', 'unattributed:no-transcript-on-local']
+
+
+def test_launcher_ledger_fields_and_legacy_fallback(tmp_path):
+    results, md, ledger, control = (tmp_path / name for name in
+                                    ('result.json', 'report.md', 'runs.jsonl', 'control.csv'))
+    projects = dict(new='windows-repo', workdir='from-workdir', stream='from-stream',
+                    invalid='invalid-fallback', bare='foo', old='old-project', minimal='minimal')
+    _, args = cli_args(tmp_path, csv_text(*(dict(session_id=session) for session in projects)),
+                       '--gpt-build-ledger', str(ledger), '--json', str(results), '--md', str(md),
+                       '--control-csv', str(control))
+    control.write_text('rows,input,output,cache_read,cache_write\n7,7000,140,21000,28\n',
+                       encoding='utf-8')
+
+    def legacy(session, **fields):
+        transcript(tmp_path, f'{session}/stream.jsonl', {'session_id': session})
+        return dict(out=str(tmp_path / session), workdir=f'/scratch/{session}') | fields
+
+    missing = str(tmp_path / 'missing')
+    transcript(tmp_path, ledger.name,
+               dict(child_session_id='new', repo=r'C:\repos\windows-repo\.git', out=missing,
+                    workdir='/must-not-resolve', session_id='continued', project='ignored', host='other'),
+               dict(child_session_id='workdir', repo=None, workdir='/scratch/workdir'),
+               legacy('stream', child_session_id=None, repo='//server/share/from-stream/.git/'),
+               legacy('invalid', child_session_id=123, repo='relative/x'),
+               dict(child_session_id='bare', repo='D:/repos/foo.git'),
+               legacy('old'),
+               dict(child_session_id='minimal', repo='/srv/minimal/.git'),
+               dict(child_session_id='bad\0id', repo='/srv/no-session.git', session_id='continued'),
+               dict(child_session_id='new', repo=r'\\server\share\duplicate.git'),
+               dict(child_session_id='no-project', repo=[], workdir='bad\0path'),
+               [],
+               dict(child_session_id='', repo='/srv/no-stream.git', out=missing))
+
+    def git_resolver(path):
+        return {'/scratch/workdir': '/repos/from-workdir/.git',
+                '/scratch/invalid': '/repos/invalid-fallback/.git',
+                '/scratch/old': '/repos/old-project/.git'}[path]
+
+    assert report.main(args, git_resolver=git_resolver) == 0
+    data = json.loads(results.read_text(encoding='utf-8'))
+    assert {row['project'] for row in data['gpt_by_project']} == set(projects.values())
+    assert data['ledger_coverage'] == dict(ledger_lines=12, streams_found=3, sessions_added=7,
+                                           bad_lines=3, missing_streams=1,
+                                           child_id_fields=5, repo_fields=6)
+    assert ('missing or unreadable streams: 1. Launcher fields: 5 child_session_id, 6 repo.'
+            in md.read_text(encoding='utf-8'))
+    assert data['reconciliation'] == {'status': 'PASS (independent control)',
+                                      'control': 'PASS', 'differences': []}
+    assert sum(row['total'] for row in data['gpt_by_project']) == sum(
+        row['total'] for row in data['gateway_totals'] if row['family'] == 'gpt') == 28168
+
+
+def test_launcher_ledger_fields_keep_transcript_priority_with_git_disabled(tmp_path):
+    results, ledger = tmp_path / 'result.json', tmp_path / 'runs.jsonl'
+    root, args = cli_args(tmp_path, csv_text({}, dict(session_id='ledger-only')),
+                          '--gpt-build-ledger', str(ledger), '--json', str(results), '--no-git-resolve')
+    transcript(root, 'encoded/main.jsonl', assistant(cwd='/scratch/transcript'))
+    transcript(tmp_path, ledger.name,
+               dict(child_session_id='known', repo='/srv/not-the-transcript.git'),
+               dict(child_session_id='ledger-only', repo=r'\\server\share\ledger-project\.git'))
+
+    assert report.main(args, git_resolver=lambda _: pytest.fail('git disabled')) == 0
+    data = json.loads(results.read_text(encoding='utf-8'))
+    assert {row['project']: row['attribution_rows'] for row in data['gpt_workload']} == {
+        'transcript': {'transcript': 1, 'gpt-build-ledger': 0, 'none': 0},
+        'ledger-project': {'transcript': 0, 'gpt-build-ledger': 1, 'none': 0},
+    }
+    assert data['ledger_coverage'] == dict(ledger_lines=2, streams_found=0, sessions_added=1,
+                                           bad_lines=0, missing_streams=0,
+                                           child_id_fields=2, repo_fields=2)
 
 
 def test_f4_family_split_and_project_order(tmp_path):
