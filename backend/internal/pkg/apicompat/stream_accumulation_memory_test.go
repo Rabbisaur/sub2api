@@ -170,106 +170,102 @@ func TestStreamAccumulationChatResponsesToolIsolation(t *testing.T) {
 	require.NoError(t, state.ValidateToolCallArguments())
 }
 
+func streamAccumulationStartRead(state *ResponsesEventToAnthropicState, idx int) {
+	ResponsesEventToAnthropicEvents(&ResponsesStreamEvent{Type: "response.output_item.added", OutputIndex: idx, Item: &ResponsesOutput{Type: "function_call", CallID: fmt.Sprintf("call_%d", idx), Name: "Read"}}, state)
+}
+
+func streamAccumulationReadDelta(state *ResponsesEventToAnthropicState, idx int, delta string) []AnthropicStreamEvent {
+	return ResponsesEventToAnthropicEvents(&ResponsesStreamEvent{Type: "response.function_call_arguments.delta", OutputIndex: idx, Delta: delta}, state)
+}
+
+func streamAccumulationReadDone(state *ResponsesEventToAnthropicState, idx int) []AnthropicStreamEvent {
+	return ResponsesEventToAnthropicEvents(&ResponsesStreamEvent{Type: "response.output_item.done", OutputIndex: idx, Item: &ResponsesOutput{Type: "function_call", CallID: fmt.Sprintf("call_%d", idx), Name: "Read"}}, state)
+}
+
 func TestStreamAccumulationReadRawArgumentsAndReset(t *testing.T) {
 	state := NewResponsesEventToAnthropicState()
-	startTool := func(idx int) {
-		ResponsesEventToAnthropicEvents(&ResponsesStreamEvent{Type: "response.output_item.added", OutputIndex: idx, Item: &ResponsesOutput{Type: "function_call", CallID: fmt.Sprintf("call_%d", idx), Name: "Read"}}, state)
-	}
-	startTool(0)
-	state.CurrentToolArgs = `{"file_path":"`
-	ResponsesEventToAnthropicEvents(&ResponsesStreamEvent{Type: "response.function_call_arguments.delta", OutputIndex: 0, Delta: "/tmp/one"}, state)
-	require.Equal(t, `{"file_path":"/tmp/one`, state.CurrentToolArgs)
-	require.NotNil(t, state.currentToolArgsValidation)
-	require.Equal(t, state.CurrentToolArgs, string(state.currentToolArgsValidation.data))
-	firstSnapshot := state.CurrentToolArgs
-	firstValidationSnapshot := state.currentToolArgsValidation.data
-	// Same-length caller replacement must also be respected by this special
-	// path, whose externally visible raw JSON differs from sanitized output.
-	state.CurrentToolArgs = `{"file_path":"/tmp/two`
-	events := ResponsesEventToAnthropicEvents(&ResponsesStreamEvent{Type: "response.function_call_arguments.delta", OutputIndex: 0, Delta: `","pages":""}`}, state)
-	require.Len(t, events, 1)
-	require.JSONEq(t, `{"file_path":"/tmp/two"}`, events[0].Delta.PartialJSON)
-	require.Equal(t, `{"file_path":"/tmp/two","pages":""}`, state.CurrentToolArgs)
-	require.Equal(t, state.CurrentToolArgs, string(state.currentToolArgsValidation.data))
-	require.Equal(t, firstSnapshot, string(firstValidationSnapshot), "external replacement must not overwrite a borrowed validation prefix")
-	rawSnapshot := state.CurrentToolArgs
+	ResponsesEventToAnthropicEvents(responsesCreated(), state)
+	streamAccumulationStartRead(state, 0)
+	require.Empty(t, streamAccumulationReadDelta(state, 0, `{"file_path":"`))
+	require.Empty(t, streamAccumulationReadDelta(state, 0, "/tmp/one"))
+	item := state.items[0]
+	firstSnapshot := item.args
 	require.Equal(t, `{"file_path":"/tmp/one`, firstSnapshot)
-
-	ResponsesEventToAnthropicEvents(&ResponsesStreamEvent{Type: "response.function_call_arguments.done", OutputIndex: 0}, state)
-	require.Empty(t, state.CurrentToolArgs)
-	require.Nil(t, state.currentToolArgsValidation)
-	startTool(1)
-	require.Nil(t, state.currentToolArgsValidation)
-	ResponsesEventToAnthropicEvents(&ResponsesStreamEvent{Type: "response.function_call_arguments.delta", OutputIndex: 1, Delta: `{"file_path":"/tmp/new"}`}, state)
-	require.Equal(t, `{"file_path":"/tmp/new"}`, state.CurrentToolArgs)
-	require.Equal(t, state.CurrentToolArgs, string(state.currentToolArgsValidation.data))
+	// A same-length authoritative replacement cannot overwrite a borrowed prefix.
+	item.args = `{"file_path":"/tmp/two`
+	require.Empty(t, streamAccumulationReadDelta(state, 0, `","pages":""}`))
+	rawSnapshot := item.args
 	require.Equal(t, `{"file_path":"/tmp/two","pages":""}`, rawSnapshot)
-	require.JSONEq(t, `{"file_path":"/tmp/two"}`, events[0].Delta.PartialJSON)
+	require.Equal(t, `{"file_path":"/tmp/one`, firstSnapshot)
+	events := streamAccumulationReadDone(state, 0)
+	require.Len(t, events, 3)
+	require.Equal(t, "call_0", events[0].ContentBlock.ID)
+	require.JSONEq(t, `{"file_path":"/tmp/two"}`, events[1].Delta.PartialJSON)
+	require.Empty(t, state.items[0].args)
+	require.Nil(t, state.items[0].argsBuffer)
+	streamAccumulationStartRead(state, 1)
+	require.Nil(t, state.items[1].argsBuffer)
+	require.Empty(t, streamAccumulationReadDelta(state, 1, `{"file_path":"/tmp/new"}`))
+	require.Equal(t, `{"file_path":"/tmp/new"}`, state.items[1].args)
+	require.Equal(t, `{"file_path":"/tmp/two","pages":""}`, rawSnapshot)
+	require.JSONEq(t, `{"file_path":"/tmp/two"}`, events[1].Delta.PartialJSON)
 }
 
 func TestStreamAccumulationReadValidationCopiedStateBranches(t *testing.T) {
 	original := NewResponsesEventToAnthropicState()
-	ResponsesEventToAnthropicEvents(&ResponsesStreamEvent{Type: "response.output_item.added", OutputIndex: 0, Item: &ResponsesOutput{Type: "function_call", CallID: "call_read", Name: "Read"}}, original)
+	streamAccumulationStartRead(original, 0)
 	appendDelta := func(state *ResponsesEventToAnthropicState, value string) {
 		t.Helper()
-		events := ResponsesEventToAnthropicEvents(&ResponsesStreamEvent{Type: "response.function_call_arguments.delta", OutputIndex: 0, Delta: value}, state)
-		require.Empty(t, events, "unfinished strings must not pass the complete-JSON gate")
-		require.NotNil(t, state.currentToolArgsValidation)
-		require.Equal(t, state.CurrentToolArgs, string(state.currentToolArgsValidation.data))
-		require.Equal(t, state.CurrentToolArgs, state.currentToolArgsValidation.snapshot)
+		require.Empty(t, streamAccumulationReadDelta(state, 0, value))
+		item := state.items[0]
+		require.NotNil(t, item.argsBuffer)
+		require.Equal(t, item.args, item.argsBuffer.String())
 	}
-	original.CurrentToolArgs = `{"file_path":"`
-	appendDelta(original, "base")
-	baseSnapshot := original.CurrentToolArgs
-	baseValidationSnapshot := original.currentToolArgsValidation.data
+	appendDelta(original, `{"file_path":"base`)
+	baseSnapshot := original.items[0].args
 	copied := *original
-
+	itemCopy := *original.items[0]
+	copied.items = map[int]*responsesStreamItem{0: &itemCopy}
 	appendDelta(original, "/left")
-	leftValidationSnapshot := original.currentToolArgsValidation.data
+	leftSnapshot := original.items[0].args
 	appendDelta(&copied, "/right")
-	require.Equal(t, `{"file_path":"base/left`, original.CurrentToolArgs)
-	require.Equal(t, original.CurrentToolArgs, string(original.currentToolArgsValidation.data))
-	require.Equal(t, `{"file_path":"base/right`, copied.CurrentToolArgs)
+	require.Equal(t, `{"file_path":"base/left`, original.items[0].args)
+	require.Equal(t, `{"file_path":"base/right`, copied.items[0].args)
 	appendDelta(original, "/again")
-	require.Equal(t, `{"file_path":"base/left/again`, original.CurrentToolArgs)
-	require.Equal(t, `{"file_path":"base/right`, string(copied.currentToolArgsValidation.data))
-	require.Equal(t, baseSnapshot, string(baseValidationSnapshot))
-	require.Equal(t, `{"file_path":"base/left`, string(leftValidationSnapshot))
-
-	beforeReset := original.currentToolArgsValidation.data
-	original.CurrentToolArgs = ""
+	require.Equal(t, `{"file_path":"base/left/again`, original.items[0].args)
+	require.Equal(t, `{"file_path":"base/right`, copied.items[0].argsBuffer.String())
+	require.Equal(t, `{"file_path":"base`, baseSnapshot)
+	require.Equal(t, `{"file_path":"base/left`, leftSnapshot)
+	beforeReset := original.items[0].args
+	original.items[0].args = ""
 	appendDelta(original, `{"file_path":"reset`)
-	require.Equal(t, `{"file_path":"reset`, original.CurrentToolArgs)
-	require.Equal(t, `{"file_path":"base/left/again`, string(beforeReset))
-	require.Equal(t, `{"file_path":"base/right`, string(copied.currentToolArgsValidation.data))
+	require.Equal(t, `{"file_path":"reset`, original.items[0].args)
+	require.Equal(t, `{"file_path":"base/left/again`, beforeReset)
+	require.Equal(t, `{"file_path":"base/right`, copied.items[0].args)
 }
 
 func TestStreamAccumulationReadValidationStopsAfterComplete(t *testing.T) {
 	state := NewResponsesEventToAnthropicState()
-	ResponsesEventToAnthropicEvents(&ResponsesStreamEvent{Type: "response.output_item.added", OutputIndex: 0, Item: &ResponsesOutput{Type: "function_call", CallID: "call_read", Name: "Read"}}, state)
+	ResponsesEventToAnthropicEvents(responsesCreated(), state)
+	streamAccumulationStartRead(state, 0)
 	const raw = `{"file_path":"/tmp/file","pages":""}`
-	events := ResponsesEventToAnthropicEvents(&ResponsesStreamEvent{Type: "response.function_call_arguments.delta", OutputIndex: 0, Delta: raw}, state)
-	require.Len(t, events, 1)
-	require.True(t, state.CurrentToolHadDelta)
-	validation := state.currentToolArgsValidation
-	require.NotNil(t, validation)
-	require.Equal(t, raw, string(validation.data))
-	validationCapacity := cap(validation.data)
-
+	require.Empty(t, streamAccumulationReadDelta(state, 0, raw))
+	require.Empty(t, ResponsesEventToAnthropicEvents(&ResponsesStreamEvent{Type: "response.function_call_arguments.done", OutputIndex: 0}, state))
+	item := state.items[0]
+	require.True(t, item.argsDone)
 	for _, trailing := range []string{" ", strings.Repeat("x", 1024)} {
-		previous := state.CurrentToolArgs
-		events := ResponsesEventToAnthropicEvents(&ResponsesStreamEvent{Type: "response.function_call_arguments.delta", OutputIndex: 0, Delta: trailing}, state)
-		require.Empty(t, events, "a completed Read tool must not emit another sanitized delta")
-		require.Equal(t, previous+trailing, state.CurrentToolArgs, "the existing public string still accumulates late deltas")
-		require.Same(t, validation, state.currentToolArgsValidation)
-		require.Equal(t, raw, string(validation.data))
-		require.Equal(t, raw, validation.snapshot)
-		require.Equal(t, validationCapacity, cap(validation.data))
+		require.Empty(t, streamAccumulationReadDelta(state, 0, trailing))
+		require.Equal(t, raw, item.args, "late fragments cannot cause another validation or copy")
 	}
-	require.JSONEq(t, `{"file_path":"/tmp/file"}`, events[0].Delta.PartialJSON)
-	ResponsesEventToAnthropicEvents(&ResponsesStreamEvent{Type: "response.function_call_arguments.done", OutputIndex: 0}, state)
-	require.Nil(t, state.currentToolArgsValidation)
-	require.Empty(t, state.CurrentToolArgs)
+	events := streamAccumulationReadDone(state, 0)
+	require.Len(t, events, 3)
+	require.Equal(t, "call_0", events[0].ContentBlock.ID)
+	require.Equal(t, "Read", events[0].ContentBlock.Name)
+	require.JSONEq(t, `{"file_path":"/tmp/file"}`, events[1].Delta.PartialJSON)
+	requireAnthropicBlockLifecycle(t, events)
+	require.Empty(t, streamAccumulationReadDone(state, 0))
+	require.Nil(t, state.items[0].argsBuffer)
+	require.Empty(t, state.items[0].args)
 }
 
 func TestStreamAccumulationDeferredAnthropicTools(t *testing.T) {
@@ -323,9 +319,7 @@ func BenchmarkStreamAccumulationAnthropic64ByteDeltas(b *testing.B) {
 	}
 }
 
-// Read's existing complete-JSON gate inspects the accumulated arguments on
-// every delta. Keep the file_path string unfinished to measure that independent
-// cost without changing when the converter emits sanitized tool input.
+// Measure accumulation of an unfinished Read tool before item completion.
 func BenchmarkStreamAccumulationRead64ByteDeltas(b *testing.B) {
 	for _, size := range []int{32 << 10, 128 << 10, 512 << 10} {
 		b.Run(fmt.Sprintf("%dKiB", size>>10), func(b *testing.B) {
@@ -338,17 +332,14 @@ func BenchmarkStreamAccumulationRead64ByteDeltas(b *testing.B) {
 			for i := 0; i < b.N; i++ {
 				state := NewResponsesEventToAnthropicState()
 				state.MessageStartSent = true
-				state.ContentBlockOpen = true
-				state.CurrentBlockType = "tool_use"
-				state.CurrentToolName = "Read"
-				state.OutputIndexToBlockIdx[0] = 0
+				streamAccumulationStartRead(state, 0)
 				ResponsesEventToAnthropicEvents(firstEvent, state)
 				for received := 64; received < size; received += 64 {
 					ResponsesEventToAnthropicEvents(nextEvent, state)
 				}
-				streamAccumulationBenchmarkSink = state.CurrentToolArgs
-				if len(streamAccumulationBenchmarkSink) != size || state.CurrentToolHadDelta {
-					b.Fatalf("unfinished Read arguments: bytes=%d, emitted=%v", len(streamAccumulationBenchmarkSink), state.CurrentToolHadDelta)
+				streamAccumulationBenchmarkSink = state.items[0].args
+				if len(streamAccumulationBenchmarkSink) != size || state.items[0].argsDone {
+					b.Fatalf("unfinished Read arguments: bytes=%d, emitted=%v", len(streamAccumulationBenchmarkSink), state.items[0].argsDone)
 				}
 			}
 		})

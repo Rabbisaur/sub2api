@@ -43,7 +43,7 @@ func TestExtractOpenAIReasoningEffortFromBodyModelCandidates(t *testing.T) {
 			want:       "max",
 		},
 		{
-			name:       "显式 max 非 5.6 首候选仍折叠为 xhigh",
+			name:       "显式 max 映射到旧模型仍折叠为 xhigh",
 			body:       bodyWithMax,
 			candidates: []string{"gpt-5.4", "sol"},
 			want:       "xhigh",
@@ -82,7 +82,6 @@ func TestExtractOpenAIReasoningEffortModelCandidates(t *testing.T) {
 // normalizeCodexModel 剥掉 effort 后缀，用量元数据的 effort 必须仍能从
 // 原始模型名后缀推导出来。
 func TestOpenAIGatewayServiceForwardOAuthDerivesEffortFromSuffixModel(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	upstream := &httpUpstreamRecorder{
 		resp: &http.Response{
 			StatusCode: http.StatusOK,

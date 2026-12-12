@@ -1,8 +1,11 @@
 package apicompat
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"hash"
 	"strings"
 	"time"
 )
@@ -120,7 +123,7 @@ func anthropicUsageFromResponsesUsage(usage *ResponsesUsage) AnthropicUsage {
 		inputTokens = 0
 	}
 
-	return AnthropicUsage{
+	out := AnthropicUsage{
 		InputTokens:                     inputTokens,
 		OutputTokens:                    usage.OutputTokens,
 		CacheReadInputTokens:            cachedTokens,
@@ -128,6 +131,10 @@ func anthropicUsageFromResponsesUsage(usage *ResponsesUsage) AnthropicUsage {
 		CacheCreationInputTokensPresent: true,
 		CacheReadInputTokensPresent:     true,
 	}
+	if details := usage.OutputTokensDetails; details != nil && details.ReasoningTokens > 0 {
+		out.OutputTokensDetails = &AnthropicOutputTokensDetails{ThinkingTokens: min(details.ReasoningTokens, usage.OutputTokens)}
+	}
+	return out
 }
 
 func responsesStatusToAnthropicStopReason(status string, details *ResponsesIncompleteDetails, blocks []AnthropicContentBlock) string {
@@ -202,50 +209,92 @@ func sanitizeAnthropicToolUseInput(name string, raw string) json.RawMessage {
 // Streaming: ResponsesStreamEvent → []AnthropicStreamEvent (stateful converter)
 // ---------------------------------------------------------------------------
 
-// responsesTextPart identifies one output_text part of a streamed response.
-type responsesTextPart struct {
-	OutputIndex  int
-	ContentIndex int
+const (
+	responsesPendingLimit = 8 << 20
+	responsesItemLimit    = 1024
+	responsesPartLimit    = 1024
+)
+
+// Keep only pending text. A fixed-size digest reconciles full snapshots against
+// the already-delivered prefix without retaining an unbounded response transcript.
+type responsesStreamPart struct {
+	text             string
+	buffer           *strings.Builder
+	sent             int
+	digest           hash.Hash
+	emitted          bool
+	closed           bool
+	checkTextOnDrain bool
+}
+
+// Digests retain identity without retaining arbitrary upstream ID strings.
+type responsesStreamID [sha256.Size]byte
+
+func resToAnthID(id string) responsesStreamID {
+	if id == "" {
+		return responsesStreamID{}
+	}
+	return sha256.Sum256([]byte(id))
+}
+
+type responsesStreamItem struct {
+	kind          string
+	name          string
+	callID        string
+	id            string
+	query         string
+	signature     string
+	parts         map[int]*responsesStreamPart
+	rawParts      map[int]*responsesStreamPart
+	itemKey       responsesStreamID
+	doneKey       responsesStreamID
+	callKey       responsesStreamID
+	next          *responsesStreamItem // reused position, in arrival order
+	retired       bool
+	blocked       bool
+	visible       bool
+	args          string
+	argsBuffer    *strings.Builder
+	argsDone      bool
+	searchResults string
+	complete      bool
+	closed        bool
 }
 
 // ResponsesEventToAnthropicState tracks state for converting a sequence of
 // Responses SSE events directly into Anthropic SSE events.
 type ResponsesEventToAnthropicState struct {
-	MessageStartSent bool
-	MessageStopSent  bool
-
-	ContentBlockIndex         int
-	ContentBlockOpen          bool
-	CurrentBlockType          string // "text" | "thinking" | "tool_use"
-	CurrentToolName           string
-	CurrentToolArgs           string
-	CurrentToolHadDelta       bool
-	currentToolArgsBuffer     *strings.Builder
-	currentToolArgsValidation *streamStringBytes
-	// PendingThinkingSignature is filled from reasoning.encrypted_content and
-	// emitted as signature_delta before the thinking block is closed.
-	PendingThinkingSignature string
-	HasToolCall              bool
-
-	// XAIServerSideSearch is set by callers whose upstream is xAI. A
-	// custom_tool_call that IsServerSideSearchCall then never becomes a tool_use
-	// block, because xAI runs it itself.
+	MessageStartSent    bool
+	MessageStopSent     bool
+	ContentBlockIndex   int
+	HasToolCall         bool
 	XAIServerSideSearch bool
+	// Err is sticky. The stream consumer must check it after each conversion
+	// and stop delivering converter output on failure.
+	Err error
 
-	// OutputIndexToBlockIdx maps Responses output_index → Anthropic content block index.
-	OutputIndexToBlockIdx map[int]int
+	items     map[int]*responsesStreamItem
+	synthetic map[int]bool
+	reused    map[int]*responsesStreamItem // only positions with a replacement
+	itemCount int
+	seenCalls map[responsesStreamID]bool
+	seenItems map[responsesStreamID]bool
+	textIDs   map[responsesStreamID]bool
 
-	// textByPart records the text already delivered for each output_text part
-	// so that a done payload can be reconciled against it. It outlives the
-	// content block; closeCurrentBlock must not reset it.
-	textByPart map[responsesTextPart]*strings.Builder
-	// textDelivered records whether any assistant text reached the client.
-	textDelivered bool
+	phases          map[int]string // upstream message phase per output index (telemetry only)
+	sawFunctionCall bool
+	maxIndex        int
+	terminal        bool
+	pendingBytes    int
+	active          int
+	activeItem      *responsesStreamItem
+	blockOpen       bool
 
 	InputTokens              int
 	OutputTokens             int
 	CacheReadInputTokens     int
 	CacheCreationInputTokens int
+	OutputTokensDetails      *AnthropicOutputTokensDetails
 
 	ResponseID string
 	Model      string
@@ -255,9 +304,8 @@ type ResponsesEventToAnthropicState struct {
 // NewResponsesEventToAnthropicState returns an initialised stream state.
 func NewResponsesEventToAnthropicState() *ResponsesEventToAnthropicState {
 	return &ResponsesEventToAnthropicState{
-		OutputIndexToBlockIdx: make(map[int]int),
-		textByPart:            make(map[responsesTextPart]*strings.Builder),
-		Created:               time.Now().Unix(),
+		items:   make(map[int]*responsesStreamItem),
+		Created: time.Now().Unix(),
 	}
 }
 
@@ -267,50 +315,50 @@ func ResponsesEventToAnthropicEvents(
 	evt *ResponsesStreamEvent,
 	state *ResponsesEventToAnthropicState,
 ) []AnthropicStreamEvent {
-	switch evt.Type {
-	case "response.created":
-		return resToAnthHandleCreated(evt, state)
-	case "response.output_item.added":
-		return resToAnthHandleOutputItemAdded(evt, state)
-	case "response.output_text.delta":
-		return resToAnthHandleTextDelta(evt, state)
-	case "response.output_text.done":
-		return resToAnthHandleTextDone(evt, state)
-	case "response.function_call_arguments.delta",
-		// custom/freeform 工具的输入增量与 function_call 参数增量同形。
-		"response.custom_tool_call_input.delta":
-		return resToAnthHandleFuncArgsDelta(evt, state)
-	case "response.function_call_arguments.done":
-		return resToAnthHandleFuncArgsDone(evt, state)
-	case "response.output_item.done":
-		return resToAnthHandleOutputItemDone(evt, state)
-	case "response.reasoning_summary_text.delta",
-		// 原始推理文本增量，与 reasoning summary 一样映射为 thinking。
-		"response.reasoning_text.delta":
-		return resToAnthHandleReasoningDelta(evt, state)
-	case "response.reasoning_summary_text.done":
-		// Keep the thinking block open until response.output_item.done.
-		// Grok/Codex attach encrypted_content on the finished reasoning item;
-		// closing early would drop signature_delta and break multi-turn cache.
-		return nil
-	// response.done 是 Realtime/WS 与项目透传路径使用的终止别名；
-	// 普通 Responses HTTP SSE 的公开终止事件仍以 response.completed 为主。
-	case "response.completed", "response.done", "response.incomplete", "response.failed":
-		return resToAnthHandleCompleted(evt, state)
-	default:
+	if state.Err != nil || state.MessageStopSent {
 		return nil
 	}
+	resToAnthObservePhase(state, evt)
+	resToAnthUsage(state, evt.Usage)
+	if evt.Response != nil {
+		resToAnthUsage(state, evt.Response.Usage)
+	}
+	if evt.Type == "response.created" {
+		return resToAnthHandleCreated(evt, state)
+	}
+	switch evt.Type {
+	case "response.completed", "response.done", "response.incomplete", "response.failed", "response.cancelled", "response.canceled":
+		return resToAnthHandleCompleted(evt, state)
+	}
+	events := resToAnthHandleItemEvent(evt, state)
+	if len(events) > 0 && !state.MessageStartSent {
+		events = append(resToAnthHandleCreated(evt, state), events...)
+	}
+	return events
 }
 
 // FinalizeResponsesAnthropicStream emits synthetic termination events if the
 // stream ended without a proper completion event.
 func FinalizeResponsesAnthropicStream(state *ResponsesEventToAnthropicState) []AnthropicStreamEvent {
-	if !state.MessageStartSent || state.MessageStopSent {
+	if state.MessageStopSent || state.Err != nil {
 		return nil
 	}
 
 	var events []AnthropicStreamEvent
-	events = append(events, closeCurrentBlock(state)...)
+	// EOF cannot certify a partially delivered tool call. Only items marked
+	// complete by upstream are eligible for emission.
+	resToAnthFinishPending(state, false)
+	events = append(events, resToAnthDrain(state)...)
+	if state.Err != nil {
+		return nil
+	}
+	if !state.MessageStartSent {
+		if len(events) == 0 {
+			return nil
+		}
+		events = append(resToAnthHandleCreated(&ResponsesStreamEvent{}, state), events...)
+	}
+	events = append(events, resToAnthCloseBlock(state)...)
 
 	stopReason := "end_turn"
 	if state.HasToolCall {
@@ -328,8 +376,8 @@ func FinalizeResponsesAnthropicStream(state *ResponsesEventToAnthropicState) []A
 				OutputTokens:                    state.OutputTokens,
 				CacheReadInputTokens:            state.CacheReadInputTokens,
 				CacheCreationInputTokens:        state.CacheCreationInputTokens,
-				CacheCreationInputTokensPresent: true,
-				CacheReadInputTokensPresent:     true,
+				CacheCreationInputTokensPresent: true, CacheReadInputTokensPresent: true,
+				OutputTokensDetails: state.OutputTokensDetails,
 			},
 		},
 		AnthropicStreamEvent{Type: "message_stop"},
@@ -352,517 +400,801 @@ func ResponsesAnthropicEventToSSE(evt AnthropicStreamEvent) (string, error) {
 func resToAnthHandleCreated(evt *ResponsesStreamEvent, state *ResponsesEventToAnthropicState) []AnthropicStreamEvent {
 	if evt.Response != nil {
 		state.ResponseID = evt.Response.ID
-		// Only use upstream model if no override was set (e.g. originalModel)
 		if state.Model == "" {
 			state.Model = evt.Response.Model
 		}
 	}
-
 	if state.MessageStartSent {
 		return nil
 	}
 	state.MessageStartSent = true
-
-	// Official Anthropic message_start uses stop_reason: null and usage with
-	// input_tokens when known. We leave StopReason nil (JSON null) and usage
-	// zeros until response.completed; never emit stop_reason:"" which breaks
-	// strict clients' turn-finalization / session usage accounting.
-	return []AnthropicStreamEvent{{
-		Type: "message_start",
-		Message: &AnthropicResponse{
-			ID:         state.ResponseID,
-			Type:       "message",
-			Role:       "assistant",
-			Content:    []AnthropicContentBlock{},
-			Model:      state.Model,
-			StopReason: nil,
-			Usage: AnthropicUsage{
-				InputTokens:                     0,
-				OutputTokens:                    0,
-				CacheCreationInputTokensPresent: true,
-				CacheReadInputTokensPresent:     true,
-			},
-		},
-	}}
+	return []AnthropicStreamEvent{{Type: "message_start", Message: &AnthropicResponse{
+		ID: state.ResponseID, Type: "message", Role: "assistant", Content: []AnthropicContentBlock{}, Model: state.Model,
+		Usage: anthropicUsageFromResponsesUsage(nil),
+	}}}
 }
 
-func resToAnthHandleOutputItemAdded(evt *ResponsesStreamEvent, state *ResponsesEventToAnthropicState) []AnthropicStreamEvent {
-	if evt.Item == nil {
+func resToAnthFail(state *ResponsesEventToAnthropicState, format string, args ...any) {
+	if state.Err == nil {
+		state.Err = fmt.Errorf(format, args...)
+		state.items = nil
+		state.reused = nil
+		state.synthetic = nil
+		state.seenCalls = nil
+		state.seenItems = nil
+		state.textIDs = nil
+		state.activeItem = nil
+		state.pendingBytes = 0
+	}
+}
+
+func resToAnthNewItem(state *ResponsesEventToAnthropicState, index int, previous *responsesStreamItem) *responsesStreamItem {
+	if state.itemCount >= responsesItemLimit {
+		resToAnthFail(state, "Responses stream exceeds %d output items", responsesItemLimit)
 		return nil
 	}
+	item := &responsesStreamItem{}
+	state.itemCount++
+	if previous != nil {
+		previous.next = item
+	} else {
+		state.items[index] = item
+		state.maxIndex = max(state.maxIndex, index+1)
+	}
+	return item
+}
 
-	switch evt.Item.Type {
-	// function_call 与 custom_tool_call（custom/freeform 工具，如新版 apply_patch）
-	// 同样映射为 Anthropic 的 tool_use 块。
-	case "function_call", "custom_tool_call":
-		if state.XAIServerSideSearch && IsServerSideSearchCall(evt.Item.Type, evt.Item.CallID) {
+func resToAnthEventItem(state *ResponsesEventToAnthropicState, evt *ResponsesStreamEvent) *responsesStreamItem {
+	index := evt.OutputIndex
+	if index < 0 || index >= responsesItemLimit {
+		resToAnthFail(state, "Responses stream output index %d exceeds limit", index)
+		return nil
+	}
+	item := resToAnthLatestItem(state, index)
+	if item != nil {
+		full := evt.Item
+		if evt.Type != "response.output_item.added" || full == nil || !resToAnthReusesIndex(item, full) {
+			return item
+		}
+		item.closed = true
+		// If draining has already passed this slot, the reused item goes at
+		// the end. Otherwise it follows the previous item in source order.
+		if item.retired {
+			index = state.maxIndex
+			item = nil
+		}
+	} else if occupied := state.items[index]; occupied != nil {
+		index = state.maxIndex
+	}
+	item = resToAnthNewItem(state, index, item)
+	if item != nil && (index != evt.OutputIndex || state.items[index] != item) {
+		if index != evt.OutputIndex {
+			if state.synthetic == nil {
+				state.synthetic = make(map[int]bool)
+			}
+			state.synthetic[index] = true
+		}
+		if state.reused == nil {
+			state.reused = make(map[int]*responsesStreamItem)
+		}
+		state.reused[evt.OutputIndex] = item
+	}
+	return item
+}
+
+func resToAnthLatestItem(state *ResponsesEventToAnthropicState, index int) *responsesStreamItem {
+	if item := state.reused[index]; item != nil {
+		return item
+	}
+	if state.synthetic[index] {
+		return nil
+	}
+	return state.items[index]
+}
+
+func resToAnthReusesIndex(item *responsesStreamItem, full *ResponsesOutput) bool {
+	return (item.kind != "" && item.kind != full.Type) ||
+		resToAnthIDConflict(item.itemKey, resToAnthID(full.ID)) ||
+		resToAnthIDConflict(item.callKey, resToAnthID(full.CallID))
+}
+
+func resToAnthIDConflict(a, b responsesStreamID) bool {
+	return a != (responsesStreamID{}) && b != (responsesStreamID{}) && a != b
+}
+
+func resToAnthPart(state *ResponsesEventToAnthropicState, item *responsesStreamItem, index int, raw bool) *responsesStreamPart {
+	if index < 0 || index >= responsesPartLimit {
+		resToAnthFail(state, "Responses stream part index %d exceeds limit", index)
+		return nil
+	}
+	parts := &item.parts
+	if raw {
+		parts = &item.rawParts
+	}
+	if part := (*parts)[index]; part != nil {
+		return part
+	}
+	if len(item.parts)+len(item.rawParts) >= responsesPartLimit {
+		resToAnthFail(state, "Responses stream exceeds %d parts per item", responsesPartLimit)
+		return nil
+	}
+	if *parts == nil {
+		*parts = make(map[int]*responsesStreamPart)
+	}
+	part := &responsesStreamPart{}
+	(*parts)[index] = part
+	return part
+}
+
+func resToAnthReserve(state *ResponsesEventToAnthropicState, bytes int) bool {
+	if state.Err != nil {
+		return false
+	}
+	if bytes > responsesPendingLimit-state.pendingBytes {
+		resToAnthFail(state, "Responses stream pending data exceeds %d bytes", responsesPendingLimit)
+		return false
+	}
+	state.pendingBytes += bytes
+	return true
+}
+
+func resToAnthAppend(state *ResponsesEventToAnthropicState, part *responsesStreamPart, text string) {
+	if resToAnthReserve(state, len(text)) {
+		part.text = appendStreamString(&part.buffer, part.text, text)
+	}
+}
+
+func resToAnthRecover(state *ResponsesEventToAnthropicState, part *responsesStreamPart, text string) {
+	if part.emitted || len(text) < part.sent+len(part.text) {
+		return
+	}
+	if part.sent > 0 {
+		prefix := sha256.Sum256([]byte(text[:part.sent]))
+		if !bytes.Equal(prefix[:], part.digest.Sum(nil)) {
+			return
+		}
+	}
+	if strings.HasPrefix(text[part.sent:], part.text) {
+		resToAnthAppend(state, part, text[part.sent+len(part.text):])
+	}
+}
+
+func resToAnthReplace(state *ResponsesEventToAnthropicState, target *string, value string) {
+	if resToAnthReserve(state, len(value)-len(*target)) {
+		*target = value
+	}
+}
+
+func resToAnthHandleItemEvent(evt *ResponsesStreamEvent, state *ResponsesEventToAnthropicState) []AnthropicStreamEvent {
+	switch evt.Type {
+	case "response.output_item.added", "response.output_item.done",
+		"response.output_text.delta", "response.output_text.done",
+		"response.reasoning_summary_text.delta", "response.reasoning_summary_text.done",
+		"response.reasoning_text.delta", "response.reasoning_text.done",
+		"response.function_call_arguments.delta", "response.function_call_arguments.done",
+		"response.custom_tool_call_input.delta", "response.custom_tool_call_input.done":
+	default:
+		return nil
+	}
+	item := resToAnthEventItem(state, evt)
+	if item == nil {
+		return nil
+	}
+	if item.closed {
+		if evt.Type == "response.output_item.done" && evt.Item != nil &&
+			item.kind == evt.Item.Type && resToAnthIDConflict(item.callKey, resToAnthID(evt.Item.CallID)) {
+			resToAnthFail(state, "Responses stream completed tool call ID conflicts with its initial call ID")
+		}
+		return nil
+	}
+	switch evt.Type {
+	case "response.output_item.added":
+		if evt.Item != nil {
+			item.kind = evt.Item.Type
+			resToAnthSetIdentity(state, item, evt.Item)
+			if state.XAIServerSideSearch && IsServerSideSearchCall(evt.Item.Type, evt.Item.CallID) {
+				item.closed, item.blocked = true, true
+				break
+			}
+			if evt.Item.Action != nil {
+				resToAnthReplace(state, &item.query, evt.Item.Action.Query)
+			}
+			resToAnthSignature(state, item, evt.Item.EncryptedContent)
+		}
+	case "response.output_text.delta", "response.output_text.done", "response.reasoning_summary_text.delta", "response.reasoning_summary_text.done", "response.reasoning_text.delta", "response.reasoning_text.done":
+		isText := strings.HasPrefix(evt.Type, "response.output_text")
+		partIndex := evt.SummaryIndex
+		raw := strings.HasPrefix(evt.Type, "response.reasoning_text")
+		if raw {
+			partIndex = evt.ContentIndex
+		}
+		if isText {
+			partIndex = evt.ContentIndex
+			if item.kind == "" {
+				item.kind = "message"
+			}
+		} else if item.kind == "" {
+			item.kind = "reasoning"
+		}
+		if item.itemKey == (responsesStreamID{}) && evt.ItemID != "" {
+			item.itemKey = resToAnthID(evt.ItemID)
+			if isText && item.visible {
+				state.textIDs[item.itemKey] = true
+			}
+		}
+		part := resToAnthPart(state, item, partIndex, raw)
+		if part == nil {
 			return nil
 		}
-		var events []AnthropicStreamEvent
-		events = append(events, closeCurrentBlock(state)...)
+		if strings.HasSuffix(evt.Type, ".delta") {
+			if !part.closed && !part.emitted {
+				resToAnthAppend(state, part, evt.Delta)
+			}
+		} else {
+			resToAnthRecoverPart(state, item, part, evt.Text, isText)
+			part.closed = true
+		}
+	case "response.function_call_arguments.delta", "response.custom_tool_call_input.delta", "response.function_call_arguments.done", "response.custom_tool_call_input.done":
+		if item.kind == "" {
+			item.kind = "function_call"
+			if strings.HasPrefix(evt.Type, "response.custom_tool_call_input") {
+				item.kind = "custom_tool_call"
+			}
+		}
+		if evt.ItemID != "" || evt.CallID != "" || evt.Name != "" {
+			resToAnthSetIdentity(state, item, &ResponsesOutput{ID: evt.ItemID, CallID: evt.CallID, Name: evt.Name})
+		}
+		if state.XAIServerSideSearch && IsServerSideSearchCall(item.kind, item.callID) {
+			item.closed, item.blocked = true, true
+			break
+		}
+		if strings.HasSuffix(evt.Type, ".delta") {
+			if !item.argsDone && resToAnthReserve(state, len(evt.Delta)) {
+				item.args = appendStreamString(&item.argsBuffer, item.args, evt.Delta)
+			}
+		} else {
+			args := evt.Arguments
+			if evt.Type == "response.custom_tool_call_input.done" {
+				args = evt.Input
+			}
+			resToAnthStoreArgs(state, item, args)
+			item.argsDone = true
+		}
+	case "response.output_item.done":
+		if evt.Item != nil {
+			resToAnthCompleteItem(state, item, evt.Item)
+		}
+	}
+	if state.Err != nil {
+		return nil
+	}
+	return resToAnthDrain(state)
+}
 
-		idx := state.ContentBlockIndex
-		state.OutputIndexToBlockIdx[evt.OutputIndex] = idx
-		state.ContentBlockOpen = true
-		state.CurrentBlockType = "tool_use"
-		state.CurrentToolName = evt.Item.Name
-		state.CurrentToolArgs = ""
-		state.currentToolArgsBuffer = nil
-		state.currentToolArgsValidation = nil
-		state.CurrentToolHadDelta = false
-		state.HasToolCall = true
+func resToAnthSignature(state *ResponsesEventToAnthropicState, item *responsesStreamItem, signature string) {
+	if signature != "" {
+		resToAnthReplace(state, &item.signature, signature)
+	}
+}
 
-		events = append(events, AnthropicStreamEvent{
-			Type:  "content_block_start",
-			Index: &idx,
-			ContentBlock: &AnthropicContentBlock{
-				Type:  "tool_use",
-				ID:    fromResponsesCallID(evt.Item.CallID),
-				Name:  evt.Item.Name,
-				Input: json.RawMessage("{}"),
-			},
-		})
-		return events
+func resToAnthStoreArgs(state *ResponsesEventToAnthropicState, item *responsesStreamItem, args string) {
+	if args != "" && args != item.args {
+		resToAnthReplace(state, &item.args, args)
+		item.argsBuffer = nil
+	}
+}
 
-	case "reasoning":
-		var events []AnthropicStreamEvent
-		events = append(events, closeCurrentBlock(state)...)
+func resToAnthValidArgs(args string) bool {
+	return args == "" || (strings.HasPrefix(strings.TrimSpace(args), "{") && json.Valid([]byte(args)))
+}
 
-		idx := state.ContentBlockIndex
-		state.OutputIndexToBlockIdx[evt.OutputIndex] = idx
-		state.ContentBlockOpen = true
-		state.CurrentBlockType = "thinking"
-		state.PendingThinkingSignature = strings.TrimSpace(evt.Item.EncryptedContent)
+func resToAnthSetIdentity(state *ResponsesEventToAnthropicState, item *responsesStreamItem, full *ResponsesOutput) {
+	if item.name == "" && full.Name != "" {
+		resToAnthReplace(state, &item.name, full.Name)
+	}
+	if item.callKey == (responsesStreamID{}) && full.CallID != "" {
+		item.callKey = resToAnthID(full.CallID)
+		resToAnthReplace(state, &item.callID, full.CallID)
+	}
+	if item.itemKey == (responsesStreamID{}) && full.ID != "" {
+		item.itemKey = resToAnthID(full.ID)
+		if item.kind == "message" && item.visible {
+			state.textIDs[item.itemKey] = true
+		}
+	}
+	if item.kind == "web_search_call" && item.id == "" && full.ID != "" {
+		resToAnthReplace(state, &item.id, full.ID)
+	}
+}
 
-		events = append(events, AnthropicStreamEvent{
-			Type:  "content_block_start",
-			Index: &idx,
-			ContentBlock: &AnthropicContentBlock{
-				Type:     "thinking",
-				Thinking: "",
-			},
-		})
-		return events
+func resToAnthRecoverPart(state *ResponsesEventToAnthropicState, item *responsesStreamItem, part *responsesStreamPart, text string, assistantText bool) {
+	if assistantText && part.sent == 0 && part.text == "" {
+		if !resToAnthNewTextAllowed(state, item) {
+			return
+		}
+		// Check again at emission: an earlier item might still have queued text.
+		part.checkTextOnDrain = true
+	}
+	resToAnthRecover(state, part, text)
+}
 
+func resToAnthNewTextAllowed(state *ResponsesEventToAnthropicState, item *responsesStreamItem) bool {
+	return len(state.textIDs) == 0 || (item.itemKey != (responsesStreamID{}) && !item.visible &&
+		!state.textIDs[item.itemKey] && (item.doneKey == (responsesStreamID{}) || !state.textIDs[item.doneKey]))
+}
+
+func resToAnthCompleteItem(state *ResponsesEventToAnthropicState, item *responsesStreamItem, full *ResponsesOutput) {
+	if state.Err != nil || (item.kind != "" && full.Type != "" && item.kind != full.Type) {
+		return
+	}
+	if resToAnthIDConflict(item.callKey, resToAnthID(full.CallID)) {
+		resToAnthFail(state, "Responses stream completed tool call ID conflicts with its initial call ID")
+		return
+	}
+	if item.name != "" && full.Name != "" && item.name != full.Name {
+		resToAnthFail(state, "Responses stream completed tool name conflicts with its initial name")
+		return
+	}
+	if len(full.Content) > responsesPartLimit || len(full.Summary) > responsesPartLimit {
+		resToAnthFail(state, "Responses stream exceeds %d parts per item", responsesPartLimit)
+		return
+	}
+	if item.kind == "" {
+		item.kind = full.Type
+	}
+	resToAnthSetIdentity(state, item, full)
+	if full.ID != "" {
+		item.doneKey = resToAnthID(full.ID)
+	}
+	if state.XAIServerSideSearch && IsServerSideSearchCall(full.Type, full.CallID) {
+		item.closed, item.blocked = true, true
+		return
+	}
+	if full.Action != nil && item.query != full.Action.Query {
+		resToAnthReplace(state, &item.query, full.Action.Query)
+	}
+	switch item.kind {
 	case "message":
-		return nil
-	}
-
-	return nil
-}
-
-func resToAnthHandleTextDelta(evt *ResponsesStreamEvent, state *ResponsesEventToAnthropicState) []AnthropicStreamEvent {
-	return resToAnthEmitText(evt.Delta, resToAnthTextPartOf(evt), state)
-}
-
-func resToAnthTextPartOf(evt *ResponsesStreamEvent) responsesTextPart {
-	return responsesTextPart{OutputIndex: evt.OutputIndex, ContentIndex: evt.ContentIndex}
-}
-
-// resToAnthEmitText opens a text block when needed, emits text, and records it
-// against its part so that a later payload for the same part is reconciled
-// against what the client already received.
-func resToAnthEmitText(text string, part responsesTextPart, state *ResponsesEventToAnthropicState) []AnthropicStreamEvent {
-	if text == "" {
-		return nil
-	}
-
-	var events []AnthropicStreamEvent
-
-	if !state.ContentBlockOpen || state.CurrentBlockType != "text" {
-		events = append(events, closeCurrentBlock(state)...)
-
-		idx := state.ContentBlockIndex
-		state.ContentBlockOpen = true
-		state.CurrentBlockType = "text"
-
-		events = append(events, AnthropicStreamEvent{
-			Type:  "content_block_start",
-			Index: &idx,
-			ContentBlock: &AnthropicContentBlock{
-				Type: "text",
-				Text: "",
-			},
-		})
-	}
-
-	delivered, ok := state.textByPart[part]
-	if !ok {
-		delivered = &strings.Builder{}
-		state.textByPart[part] = delivered
-	}
-	_, _ = delivered.WriteString(text)
-	state.textDelivered = true
-
-	idx := state.ContentBlockIndex
-	events = append(events, AnthropicStreamEvent{
-		Type:  "content_block_delta",
-		Index: &idx,
-		Delta: &AnthropicDelta{
-			Type: "text_delta",
-			Text: text,
-		},
-	})
-	return events
-}
-
-// resToAnthRecoverText emits the tail of a finished text payload that never
-// reached the client. Streamed text cannot be recalled, so a payload that does
-// not extend what was already delivered is left alone.
-func resToAnthRecoverText(text string, part responsesTextPart, state *ResponsesEventToAnthropicState) []AnthropicStreamEvent {
-	builder, known := state.textByPart[part]
-	if !known && state.textDelivered {
-		// The payload is indexed differently from every delta seen so far, so
-		// which part it finishes cannot be established. Recovering it could
-		// repeat an answer the client already has, which is worse than leaving
-		// a partially delivered one alone.
-		return nil
-	}
-
-	var delivered string
-	if known {
-		delivered = builder.String()
-	}
-	if text == delivered || !strings.HasPrefix(text, delivered) {
-		return nil
-	}
-	return resToAnthEmitText(text[len(delivered):], part, state)
-}
-
-// resToAnthHandleTextDone recovers text that upstream carried only on the done
-// event before closing the block, which some streams use instead of sending
-// output_text.delta at all.
-func resToAnthHandleTextDone(evt *ResponsesStreamEvent, state *ResponsesEventToAnthropicState) []AnthropicStreamEvent {
-	if state.MessageStopSent {
-		// The message is already terminated; a late payload cannot be delivered
-		// without emitting a content block after message_stop.
-		return resToAnthHandleBlockDone(state)
-	}
-
-	events := resToAnthRecoverText(evt.Text, resToAnthTextPartOf(evt), state)
-	return append(events, resToAnthHandleBlockDone(state)...)
-}
-
-func resToAnthHandleFuncArgsDelta(evt *ResponsesStreamEvent, state *ResponsesEventToAnthropicState) []AnthropicStreamEvent {
-	if evt.Delta == "" {
-		return nil
-	}
-
-	if state.CurrentBlockType == "tool_use" && state.CurrentToolName == "Read" {
-		previousArgs := state.CurrentToolArgs
-		state.CurrentToolArgs = appendStreamString(&state.currentToolArgsBuffer, state.CurrentToolArgs, evt.Delta)
-		if state.CurrentToolHadDelta || !json.Valid(appendStreamStringBytes(&state.currentToolArgsValidation, previousArgs, state.CurrentToolArgs, evt.Delta)) {
-			return nil
-		}
-
-		blockIdx, ok := state.OutputIndexToBlockIdx[evt.OutputIndex]
-		if !ok {
-			return nil
-		}
-		state.CurrentToolHadDelta = true
-		sanitized := sanitizeAnthropicToolUseInput(state.CurrentToolName, state.CurrentToolArgs)
-		return []AnthropicStreamEvent{{
-			Type:  "content_block_delta",
-			Index: &blockIdx,
-			Delta: &AnthropicDelta{
-				Type:        "input_json_delta",
-				PartialJSON: string(sanitized),
-			},
-		}}
-	}
-
-	if state.CurrentBlockType == "tool_use" {
-		state.CurrentToolHadDelta = true
-	}
-
-	blockIdx, ok := state.OutputIndexToBlockIdx[evt.OutputIndex]
-	if !ok {
-		return nil
-	}
-
-	return []AnthropicStreamEvent{{
-		Type:  "content_block_delta",
-		Index: &blockIdx,
-		Delta: &AnthropicDelta{
-			Type:        "input_json_delta",
-			PartialJSON: evt.Delta,
-		},
-	}}
-}
-
-func resToAnthHandleFuncArgsDone(evt *ResponsesStreamEvent, state *ResponsesEventToAnthropicState) []AnthropicStreamEvent {
-	if !state.ContentBlockOpen {
-		return nil
-	}
-	if state.CurrentBlockType != "tool_use" {
-		return resToAnthHandleBlockDone(state)
-	}
-
-	raw := evt.Arguments
-	if raw == "" {
-		raw = state.CurrentToolArgs
-	}
-	if raw == "" || state.CurrentToolHadDelta {
-		return closeCurrentBlock(state)
-	}
-	if state.CurrentToolName == "Read" {
-		sanitized := sanitizeAnthropicToolUseInput(state.CurrentToolName, raw)
-		if len(sanitized) == 0 {
-			return closeCurrentBlock(state)
-		}
-		raw = string(sanitized)
-	}
-
-	// 从事件的 OutputIndex 解析正确的 block index，与 resToAnthHandleFuncArgsDelta 对齐
-	blockIdx, ok := state.OutputIndexToBlockIdx[evt.OutputIndex]
-	if !ok {
-		blockIdx = state.ContentBlockIndex
-	}
-
-	// 如果 block 已关闭（ContentBlockIndex 已越过它），说明 arguments 已通过 delta 流式发完，不再补发
-	if !state.ContentBlockOpen || blockIdx != state.ContentBlockIndex {
-		return nil
-	}
-
-	events := []AnthropicStreamEvent{{
-		Type:  "content_block_delta",
-		Index: &blockIdx,
-		Delta: &AnthropicDelta{
-			Type:        "input_json_delta",
-			PartialJSON: raw,
-		},
-	}}
-	events = append(events, closeCurrentBlock(state)...)
-	return events
-}
-
-func resToAnthHandleReasoningDelta(evt *ResponsesStreamEvent, state *ResponsesEventToAnthropicState) []AnthropicStreamEvent {
-	if evt.Delta == "" {
-		return nil
-	}
-
-	blockIdx, ok := state.OutputIndexToBlockIdx[evt.OutputIndex]
-	if !ok {
-		return nil
-	}
-
-	return []AnthropicStreamEvent{{
-		Type:  "content_block_delta",
-		Index: &blockIdx,
-		Delta: &AnthropicDelta{
-			Type:     "thinking_delta",
-			Thinking: evt.Delta,
-		},
-	}}
-}
-
-func resToAnthHandleBlockDone(state *ResponsesEventToAnthropicState) []AnthropicStreamEvent {
-	if !state.ContentBlockOpen {
-		return nil
-	}
-	return closeCurrentBlock(state)
-}
-
-func resToAnthHandleOutputItemDone(evt *ResponsesStreamEvent, state *ResponsesEventToAnthropicState) []AnthropicStreamEvent {
-	if evt.Item == nil {
-		return nil
-	}
-
-	// Handle web_search_call → synthesize server_tool_use + web_search_tool_result blocks.
-	if evt.Item.Type == "web_search_call" && evt.Item.Status == "completed" {
-		return resToAnthHandleWebSearchDone(evt, state)
-	}
-	// The native tool_search_call carries its arguments only on done.
-	if evt.Item.Type == "tool_search_call" {
-		return resToAnthHandleToolSearchDone(evt, state)
-	}
-
-	// Capture encrypted_content on reasoning item done (often only present here).
-	if evt.Item.Type == "reasoning" {
-		if sig := strings.TrimSpace(evt.Item.EncryptedContent); sig != "" {
-			state.PendingThinkingSignature = sig
-		}
-	}
-
-	if state.ContentBlockOpen {
-		return closeCurrentBlock(state)
-	}
-	return nil
-}
-
-// resToAnthHandleWebSearchDone converts an OpenAI web_search_call output item
-// into Anthropic server_tool_use + web_search_tool_result content block pairs.
-// This allows Claude Code to count the searches performed.
-func resToAnthHandleWebSearchDone(evt *ResponsesStreamEvent, state *ResponsesEventToAnthropicState) []AnthropicStreamEvent {
-	var events []AnthropicStreamEvent
-	events = append(events, closeCurrentBlock(state)...)
-
-	toolUseID := "srvtoolu_" + evt.Item.ID
-	query := ""
-	if evt.Item.Action != nil {
-		query = evt.Item.Action.Query
-	}
-	inputJSON, _ := json.Marshal(map[string]string{"query": query})
-
-	// Emit server_tool_use block (start + stop).
-	idx1 := state.ContentBlockIndex
-	events = append(events, AnthropicStreamEvent{
-		Type:  "content_block_start",
-		Index: &idx1,
-		ContentBlock: &AnthropicContentBlock{
-			Type:  "server_tool_use",
-			ID:    toolUseID,
-			Name:  "web_search",
-			Input: inputJSON,
-		},
-	})
-	events = append(events, AnthropicStreamEvent{
-		Type:  "content_block_stop",
-		Index: &idx1,
-	})
-	state.ContentBlockIndex++
-
-	// Emit web_search_tool_result block (start + stop).
-	idx2 := state.ContentBlockIndex
-	events = append(events, AnthropicStreamEvent{
-		Type:  "content_block_start",
-		Index: &idx2,
-		ContentBlock: &AnthropicContentBlock{
-			Type:      "web_search_tool_result",
-			ToolUseID: toolUseID,
-			Content:   webSearchCallResults(evt.Item),
-		},
-	})
-	events = append(events, AnthropicStreamEvent{
-		Type:  "content_block_stop",
-		Index: &idx2,
-	})
-	state.ContentBlockIndex++
-
-	return events
-}
-
-// resToAnthRecoverTerminalText emits assistant text that only ever appeared in
-// the terminal response payload, which some streams populate without sending
-// any output_text event.
-//
-// It only runs when no text at all reached the client. Streamed events and the
-// terminal output array carry no guaranteed common identity, so reconciling
-// them part by part risks repeating an answer the client already has, which is
-// worse than leaving a partially streamed response as it is.
-func resToAnthRecoverTerminalText(evt *ResponsesStreamEvent, state *ResponsesEventToAnthropicState) []AnthropicStreamEvent {
-	if state.textDelivered || evt.Response == nil {
-		return nil
-	}
-
-	var events []AnthropicStreamEvent
-	for outputIndex, item := range evt.Response.Output {
-		if item.Type != "message" {
-			continue
-		}
-		for contentIndex, content := range item.Content {
-			if content.Type != "output_text" {
+		resToAnthRecoverParts(state, item, full.Content, "output_text", false, true)
+	case "reasoning":
+		for i, summary := range full.Summary {
+			if summary.Type != "summary_text" || summary.Text == "" {
 				continue
 			}
-			part := responsesTextPart{OutputIndex: outputIndex, ContentIndex: contentIndex}
-			events = append(events, resToAnthEmitText(content.Text, part, state)...)
+			part := resToAnthPart(state, item, i, false)
+			if part == nil {
+				return
+			}
+			resToAnthRecover(state, part, summary.Text)
+			part.closed = true
+		}
+		if len(item.parts) == 0 {
+			resToAnthRecoverParts(state, item, full.Content, "reasoning_text", true, false)
+		}
+		resToAnthSignature(state, item, full.EncryptedContent)
+	case "function_call", "custom_tool_call":
+		switch full.Status {
+		case "", "completed", "in_progress":
+			if state.seenCalls[item.callKey] || state.seenItems[item.itemKey] {
+				break
+			}
+			args := full.Arguments
+			if item.kind == "custom_tool_call" {
+				args = full.Input
+			}
+			resToAnthStoreArgs(state, item, args)
+			if full.Status == "in_progress" {
+				return
+			}
+			if item.kind == "function_call" && !resToAnthValidArgs(item.args) {
+				if full.Status == "completed" {
+					resToAnthFail(state, "invalid completed function call JSON object")
+				}
+				return
+			}
+			item.complete = state.Err == nil
+		}
+	case "tool_search_call":
+		if full.Status == "" || full.Status == "completed" {
+			resToAnthReplace(state, &item.args, full.Arguments)
+			item.complete = state.Err == nil
+		}
+	case "web_search_call":
+		if full.Status == "completed" {
+			resToAnthReplace(state, &item.searchResults, string(webSearchCallResults(full)))
+			item.complete = state.Err == nil
 		}
 	}
-	if len(events) > 0 {
-		events = append(events, closeCurrentBlock(state)...)
+	item.closed = true
+}
+
+func resToAnthRecoverParts(state *ResponsesEventToAnthropicState, item *responsesStreamItem, content []ResponsesContentPart, kind string, raw, assistantText bool) {
+	for i, c := range content {
+		if c.Type != kind {
+			continue
+		}
+		part := resToAnthPart(state, item, i, raw)
+		if part == nil {
+			return
+		}
+		resToAnthRecoverPart(state, item, part, c.Text, assistantText)
+		part.closed = true
+	}
+}
+
+func resToAnthCloseBlock(state *ResponsesEventToAnthropicState) []AnthropicStreamEvent {
+	if !state.blockOpen {
+		return nil
+	}
+	idx := state.ContentBlockIndex
+	state.ContentBlockIndex++
+	state.blockOpen = false
+	return []AnthropicStreamEvent{{Type: "content_block_stop", Index: &idx}}
+}
+
+func resToAnthStartBlock(state *ResponsesEventToAnthropicState, block AnthropicContentBlock) AnthropicStreamEvent {
+	idx := state.ContentBlockIndex
+	state.blockOpen = true
+	return AnthropicStreamEvent{Type: "content_block_start", Index: &idx, ContentBlock: &block}
+}
+
+func resToAnthDelta(state *ResponsesEventToAnthropicState, delta AnthropicDelta) AnthropicStreamEvent {
+	idx := state.ContentBlockIndex
+	return AnthropicStreamEvent{Type: "content_block_delta", Index: &idx, Delta: &delta}
+}
+
+func resToAnthDrain(state *ResponsesEventToAnthropicState) []AnthropicStreamEvent {
+	var events []AnthropicStreamEvent
+	for state.active < state.maxIndex {
+		item := state.activeItem
+		if item == nil {
+			item = state.items[state.active]
+		}
+		if item == nil {
+			if !state.terminal {
+				return events
+			}
+			state.active++
+			continue
+		}
+		switch item.kind {
+		case "message", "reasoning":
+			parts := item.parts
+			if item.kind == "reasoning" && len(parts) == 0 {
+				if !item.closed {
+					return events // raw reasoning is a fallback if no summary arrives
+				}
+				parts = item.rawParts
+			}
+			allowRecoveredText := resToAnthNewTextAllowed(state, item)
+			// Later parts wait for earlier parts to finish before emitting deltas.
+			for index := 0; index < responsesPartLimit; index++ {
+				part := parts[index]
+				if part == nil {
+					if !item.closed {
+						break
+					}
+					continue
+				}
+				if part.emitted {
+					continue
+				}
+				if part.checkTextOnDrain && !allowRecoveredText {
+					continue
+				}
+				if len(part.text) > 0 {
+					if !state.blockOpen {
+						block := AnthropicContentBlock{Type: "text"}
+						if item.kind == "reasoning" {
+							block.Type = "thinking"
+						}
+						events = append(events, resToAnthStartBlock(state, block))
+					}
+					text := part.text
+					part.sent += len(text)
+					if part.digest == nil {
+						part.digest = sha256.New()
+					}
+					part.digest.Write([]byte(text))
+					state.pendingBytes -= len(text)
+					part.text = ""
+					part.buffer = nil
+					if item.kind == "reasoning" {
+						events = append(events, resToAnthDelta(state, AnthropicDelta{Type: "thinking_delta", Thinking: text}))
+					} else {
+						if state.textIDs == nil {
+							state.textIDs = make(map[responsesStreamID]bool)
+						}
+						state.textIDs[item.itemKey] = true
+						if item.doneKey != (responsesStreamID{}) {
+							state.textIDs[item.doneKey] = true
+						}
+						item.visible = true
+						events = append(events, resToAnthDelta(state, AnthropicDelta{Type: "text_delta", Text: text}))
+					}
+				}
+				if !part.closed && !item.closed {
+					break
+				}
+				if item.kind == "message" && (item.closed || parts[index+1] != nil) {
+					events = append(events, resToAnthCloseBlock(state)...)
+					part.emitted = true
+				}
+			}
+			if !item.closed {
+				return events
+			}
+			if item.kind == "reasoning" && strings.TrimSpace(item.signature) != "" {
+				if !state.blockOpen {
+					events = append(events, resToAnthStartBlock(state, AnthropicContentBlock{Type: "thinking"}))
+				}
+				events = append(events, resToAnthDelta(state, AnthropicDelta{Type: "signature_delta", Signature: item.signature}))
+			}
+			item.visible = item.visible || state.blockOpen
+			events = append(events, resToAnthCloseBlock(state)...)
+		case "function_call", "custom_tool_call", "tool_search_call":
+			if !item.closed {
+				return events
+			}
+			if !item.complete || state.seenCalls[item.callKey] || state.seenItems[item.itemKey] {
+				break
+			}
+			if item.callKey != (responsesStreamID{}) {
+				if state.seenCalls == nil {
+					state.seenCalls = make(map[responsesStreamID]bool)
+				}
+				state.seenCalls[item.callKey] = true
+			}
+			events = append(events, resToAnthCloseBlock(state)...)
+			item.visible = true
+			block := AnthropicContentBlock{Type: "tool_use", ID: fromResponsesCallID(item.callID), Name: item.name}
+			var args json.RawMessage
+			if item.kind == "tool_search_call" {
+				block = toolSearchCallToolUse(ResponsesOutput{CallID: item.callID, Arguments: item.args})
+				args = block.Input
+			} else {
+				args = anthropicToolUseInput(item.kind, item.name, item.args)
+			}
+			block.Input = json.RawMessage("{}")
+			idx := state.ContentBlockIndex
+			events = append(events,
+				AnthropicStreamEvent{Type: "content_block_start", Index: &idx, ContentBlock: &block},
+				AnthropicStreamEvent{Type: "content_block_delta", Index: &idx, Delta: &AnthropicDelta{Type: "input_json_delta", PartialJSON: string(args)}},
+				AnthropicStreamEvent{Type: "content_block_stop", Index: &idx})
+			state.ContentBlockIndex++
+			state.HasToolCall = true
+		case "web_search_call":
+			if !item.closed {
+				return events
+			}
+			if item.complete {
+				events = append(events, resToAnthCloseBlock(state)...)
+				item.visible = true
+				toolUseID := "srvtoolu_" + item.id
+				inputJSON, _ := json.Marshal(map[string]string{"query": item.query})
+				idx := state.ContentBlockIndex
+				events = append(events, AnthropicStreamEvent{Type: "content_block_start", Index: &idx, ContentBlock: &AnthropicContentBlock{Type: "server_tool_use", ID: toolUseID, Name: "web_search", Input: inputJSON}}, AnthropicStreamEvent{Type: "content_block_stop", Index: &idx})
+				state.ContentBlockIndex++
+				resultIdx := state.ContentBlockIndex
+				events = append(events, AnthropicStreamEvent{Type: "content_block_start", Index: &resultIdx, ContentBlock: &AnthropicContentBlock{Type: "web_search_tool_result", ToolUseID: toolUseID, Content: json.RawMessage(item.searchResults)}}, AnthropicStreamEvent{Type: "content_block_stop", Index: &resultIdx})
+				state.ContentBlockIndex++
+			}
+		default:
+			if !item.closed {
+				return events
+			}
+		}
+		if item.visible && (item.itemKey != (responsesStreamID{}) || item.doneKey != (responsesStreamID{})) {
+			if state.seenItems == nil {
+				state.seenItems = make(map[responsesStreamID]bool)
+			}
+			if item.itemKey != (responsesStreamID{}) {
+				state.seenItems[item.itemKey] = true
+			}
+			if item.doneKey != (responsesStreamID{}) {
+				state.seenItems[item.doneKey] = true
+				if item.kind == "message" {
+					state.textIDs[item.doneKey] = true
+				}
+			}
+		}
+		resToAnthRetire(state, item)
+		state.activeItem = item.next
+		if state.activeItem == nil {
+			state.active++
+		}
 	}
 	return events
+}
+
+func resToAnthRetire(state *ResponsesEventToAnthropicState, item *responsesStreamItem) {
+	state.pendingBytes -= len(item.name) + len(item.callID) + len(item.id) + len(item.query) + len(item.signature) + len(item.args) + len(item.searchResults)
+	for _, parts := range []map[int]*responsesStreamPart{item.parts, item.rawParts} {
+		for _, part := range parts {
+			state.pendingBytes -= len(part.text)
+		}
+	}
+	*item = responsesStreamItem{
+		kind: item.kind, itemKey: item.itemKey, doneKey: item.doneKey, callKey: item.callKey,
+		next: item.next, closed: true, retired: true, visible: item.visible, blocked: item.blocked,
+	}
+}
+
+func resToAnthUsage(state *ResponsesEventToAnthropicState, usage *ResponsesUsage) {
+	if usage == nil {
+		return
+	}
+	converted := anthropicUsageFromResponsesUsage(usage)
+	state.InputTokens = converted.InputTokens
+	state.OutputTokens = converted.OutputTokens
+	state.CacheReadInputTokens = converted.CacheReadInputTokens
+	state.CacheCreationInputTokens = converted.CacheCreationInputTokens
+	state.OutputTokensDetails = converted.OutputTokensDetails
+}
+
+// Build the terminal identity index once. The item chains include bounded
+// tombstones so a shifted snapshot can still match an already drained item.
+func resToAnthTerminalItems(state *ResponsesEventToAnthropicState, output []ResponsesOutput, completed bool) {
+	terminalOnlyText := len(state.textIDs) == 0
+	if terminalOnlyText {
+		for _, head := range state.items {
+			for item := head; item != nil; item = item.next {
+				if item.kind != "message" {
+					continue
+				}
+				for _, part := range item.parts {
+					if part.text != "" {
+						terminalOnlyText = false
+					}
+				}
+			}
+		}
+	}
+	if len(output) > responsesItemLimit {
+		resToAnthFail(state, "Responses stream exceeds %d output items", responsesItemLimit)
+		return
+	}
+	byCall := make(map[responsesStreamID]*responsesStreamItem)
+	byID := make(map[responsesStreamID]*responsesStreamItem)
+	indexItem := func(item *responsesStreamItem) {
+		if item.callKey != (responsesStreamID{}) && (byCall[item.callKey] == nil || !item.retired) {
+			byCall[item.callKey] = item
+		}
+		if item.itemKey != (responsesStreamID{}) {
+			byID[item.itemKey] = item
+		}
+		if item.doneKey != (responsesStreamID{}) {
+			byID[item.doneKey] = item
+		}
+	}
+	for index := 0; index < state.maxIndex; index++ {
+		for item := state.items[index]; item != nil; item = item.next {
+			indexItem(item)
+		}
+	}
+	for position := range output {
+		full := &output[position]
+		if !completed && full.Type != "message" && full.Type != "reasoning" {
+			continue
+		}
+		callKey, itemKey := resToAnthID(full.CallID), resToAnthID(full.ID)
+		if state.seenCalls[callKey] || state.seenItems[itemKey] {
+			continue
+		}
+		item := byCall[callKey]
+		if item == nil {
+			item = byID[itemKey]
+		}
+		if item == nil {
+			candidate := resToAnthLatestItem(state, position)
+			if candidate != nil && candidate.kind == full.Type &&
+				!resToAnthIDConflict(candidate.callKey, callKey) && !resToAnthIDConflict(candidate.itemKey, itemKey) {
+				item = candidate
+			}
+		}
+		if item != nil && item.kind == full.Type && resToAnthIDConflict(item.callKey, callKey) {
+			resToAnthFail(state, "Responses stream completed tool call ID conflicts with its initial call ID")
+			return
+		}
+		if item != nil && item.blocked {
+			continue
+		}
+		if item != nil && item.closed {
+			if item.kind != "message" || item.visible || len(full.Content) == 0 {
+				continue
+			}
+			if item.retired {
+				// Move an empty tombstone to the pending tail without counting
+				// it as another source item or reopening an emitted block.
+				recovered := *item
+				recovered.next, recovered.retired = nil, false
+				item = &recovered
+				state.items[state.maxIndex] = item
+				state.maxIndex++
+			}
+		} else if item == nil {
+			index := position
+			if index < state.active || state.items[index] != nil {
+				index = state.maxIndex
+			}
+			item = resToAnthNewItem(state, index, nil)
+		}
+		if item == nil {
+			return
+		}
+		resToAnthCompleteItem(state, item, full)
+		if terminalOnlyText && item.kind == "message" {
+			// Preserve all text parts of a terminal-only snapshot as one recovery batch.
+			for _, part := range item.parts {
+				part.checkTextOnDrain = false
+			}
+		}
+		if state.Err != nil {
+			return
+		}
+		indexItem(item)
+	}
 }
 
 func resToAnthHandleCompleted(evt *ResponsesStreamEvent, state *ResponsesEventToAnthropicState) []AnthropicStreamEvent {
-	if state.MessageStopSent {
-		return nil
-	}
-
-	var events []AnthropicStreamEvent
-	events = append(events, closeCurrentBlock(state)...)
-	events = append(events, resToAnthRecoverTerminalText(evt, state)...)
-
-	stopReason := "end_turn"
-	if evt.Usage != nil {
-		usage := anthropicUsageFromResponsesUsage(evt.Usage)
-		state.InputTokens = usage.InputTokens
-		state.OutputTokens = usage.OutputTokens
-		state.CacheReadInputTokens = usage.CacheReadInputTokens
-		state.CacheCreationInputTokens = usage.CacheCreationInputTokens
+	completed := evt.Type == "response.completed" || evt.Type == "response.done"
+	if evt.Response != nil && evt.Response.Status != "" {
+		completed = completed && evt.Response.Status == "completed"
 	}
 	if evt.Response != nil {
-		if evt.Response.Usage != nil {
-			usage := anthropicUsageFromResponsesUsage(evt.Response.Usage)
-			state.InputTokens = usage.InputTokens
-			state.OutputTokens = usage.OutputTokens
-			state.CacheReadInputTokens = usage.CacheReadInputTokens
-			state.CacheCreationInputTokens = usage.CacheCreationInputTokens
-		}
-		switch evt.Response.Status {
-		case "incomplete":
-			if evt.Response.IncompleteDetails != nil && evt.Response.IncompleteDetails.Reason == "max_output_tokens" {
-				stopReason = "max_tokens"
-			}
-		case "completed":
-			if state.HasToolCall {
-				stopReason = "tool_use"
-			}
-		}
+		resToAnthTerminalItems(state, evt.Response.Output, completed)
 	}
-
+	if state.Err != nil {
+		return nil
+	}
+	resToAnthFinishPending(state, completed)
+	if state.Err != nil {
+		return nil
+	}
+	events := resToAnthHandleCreated(evt, state)
+	events = append(events, resToAnthDrain(state)...)
+	if state.Err != nil {
+		return nil
+	}
+	events = append(events, resToAnthCloseBlock(state)...)
+	stopReason := "end_turn"
+	if evt.Response != nil && evt.Response.Status == "incomplete" && evt.Response.IncompleteDetails != nil && evt.Response.IncompleteDetails.Reason == "max_output_tokens" {
+		stopReason = "max_tokens"
+	} else if completed && state.HasToolCall {
+		stopReason = "tool_use"
+	}
 	events = append(events,
-		AnthropicStreamEvent{
-			Type: "message_delta",
-			Delta: &AnthropicDelta{
-				StopReason: stopReason,
-			},
-			Usage: &AnthropicUsage{
-				InputTokens:                     state.InputTokens,
-				OutputTokens:                    state.OutputTokens,
-				CacheReadInputTokens:            state.CacheReadInputTokens,
-				CacheCreationInputTokens:        state.CacheCreationInputTokens,
-				CacheCreationInputTokensPresent: true,
-				CacheReadInputTokensPresent:     true,
-			},
-		},
-		AnthropicStreamEvent{Type: "message_stop"},
-	)
+		AnthropicStreamEvent{Type: "message_delta", Delta: &AnthropicDelta{StopReason: stopReason}, Usage: &AnthropicUsage{
+			InputTokens: state.InputTokens, OutputTokens: state.OutputTokens, CacheReadInputTokens: state.CacheReadInputTokens, CacheCreationInputTokens: state.CacheCreationInputTokens,
+			CacheCreationInputTokensPresent: true, CacheReadInputTokensPresent: true,
+			OutputTokensDetails: state.OutputTokensDetails,
+		}}, AnthropicStreamEvent{Type: "message_stop"})
 	state.MessageStopSent = true
 	return events
 }
 
-func closeCurrentBlock(state *ResponsesEventToAnthropicState) []AnthropicStreamEvent {
-	if !state.ContentBlockOpen {
-		return nil
-	}
-	idx := state.ContentBlockIndex
-	var events []AnthropicStreamEvent
-	// Emit signature_delta before stop so Claude clients retain encrypted
-	// reasoning for the next turn (required for Grok multi-turn cache).
-	if state.CurrentBlockType == "thinking" {
-		if sig := strings.TrimSpace(state.PendingThinkingSignature); sig != "" {
-			events = append(events, AnthropicStreamEvent{
-				Type:  "content_block_delta",
-				Index: &idx,
-				Delta: &AnthropicDelta{
-					Type:      "signature_delta",
-					Signature: sig,
-				},
-			})
+// Only a successful terminal event can certify a call without an item done.
+func resToAnthFinishPending(state *ResponsesEventToAnthropicState, completed bool) {
+	state.terminal = true
+	for _, head := range state.items {
+		for item := head; item != nil; item = item.next {
+			if item.closed {
+				continue
+			}
+			if completed && !state.seenCalls[item.callKey] && !state.seenItems[item.itemKey] {
+				switch item.kind {
+				case "function_call":
+					if !resToAnthValidArgs(item.args) {
+						resToAnthFail(state, "invalid completed function call JSON object")
+						return
+					}
+					item.complete = item.name != ""
+				case "custom_tool_call":
+					item.complete = item.argsDone && item.name != "" &&
+						!(state.XAIServerSideSearch && IsServerSideSearchCall(item.kind, item.callID))
+				}
+			}
+			item.closed = true
 		}
-		state.PendingThinkingSignature = ""
 	}
-	state.ContentBlockOpen = false
-	state.ContentBlockIndex++
-	state.CurrentToolName = ""
-	state.CurrentToolArgs = ""
-	state.currentToolArgsBuffer = nil
-	state.currentToolArgsValidation = nil
-	state.CurrentToolHadDelta = false
-	events = append(events, AnthropicStreamEvent{
-		Type:  "content_block_stop",
-		Index: &idx,
-	})
-	return events
 }

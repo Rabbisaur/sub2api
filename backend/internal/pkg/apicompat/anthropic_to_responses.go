@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"unicode"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 )
@@ -22,10 +23,18 @@ func AnthropicToResponsesWithMinOutputTokens(req *AnthropicRequest, minOutputTok
 	return AnthropicToResponsesWithOptions(req, AnthropicToResponsesOptions{MinOutputTokens: minOutputTokens})
 }
 
+// ResponsesReplayPolicy controls destination-specific reasoning replay.
+type ResponsesReplayPolicy struct {
+	AllowGPTReasoning bool
+	// EmitAssistantPhase labels replayed assistant text with a derived phase.
+	EmitAssistantPhase bool
+}
+
 // AnthropicToResponsesOptions controls conversion and optional deferred effort
 // validation. Callers deferring validation must validate raw selections before
 // conversion and the final effort after applying their policy.
 type AnthropicToResponsesOptions struct {
+	ReplayPolicy                   ResponsesReplayPolicy
 	MinOutputTokens                int
 	DeferReasoningEffortValidation bool
 }
@@ -36,7 +45,7 @@ func AnthropicToResponsesWithOptions(req *AnthropicRequest, options AnthropicToR
 			return nil, err
 		}
 	}
-	input, err := convertAnthropicToResponsesInput(req.System, req.Messages)
+	input, err := convertAnthropicToResponsesInputWithReplayPolicy(req.System, req.Messages, options.ReplayPolicy)
 	if err != nil {
 		return nil, err
 	}
@@ -82,7 +91,7 @@ func AnthropicToResponsesWithOptions(req *AnthropicRequest, options AnthropicToR
 
 	// An explicit thinking disable takes precedence over output_config.effort.
 	effort := anthropicReasoningEffort(req)
-	if (openai.GPT62ModelID(req.Model) != "" || openai.IsGPT61SolModelSpelling(req.Model) || openai.IsGPT61TerraModelSpelling(req.Model)) && req.OutputConfig != nil && req.OutputConfig.Effort == "max" && effort != "none" {
+	if (openai.GPT63ModelID(req.Model) != "" || openai.GPT62ModelID(req.Model) != "" || openai.IsGPT61SolModelSpelling(req.Model) || openai.IsGPT61TerraModelSpelling(req.Model)) && req.OutputConfig != nil && req.OutputConfig.Effort == "max" && effort != "none" {
 		effort = "max"
 	}
 	out.Reasoning = &ResponsesReasoning{
@@ -140,6 +149,10 @@ func convertAnthropicToolChoiceToResponses(raw json.RawMessage) (json.RawMessage
 // convertAnthropicToResponsesInput builds the Responses API input items array
 // from the Anthropic system field and message list.
 func convertAnthropicToResponsesInput(system json.RawMessage, msgs []AnthropicMessage) ([]ResponsesInputItem, error) {
+	return convertAnthropicToResponsesInputWithReplayPolicy(system, msgs, ResponsesReplayPolicy{})
+}
+
+func convertAnthropicToResponsesInputWithReplayPolicy(system json.RawMessage, msgs []AnthropicMessage, policy ResponsesReplayPolicy) ([]ResponsesInputItem, error) {
 	var out []ResponsesInputItem
 
 	// System prompt → developer role input item. ChatGPT Codex SSE behaves like
@@ -161,7 +174,7 @@ func convertAnthropicToResponsesInput(system json.RawMessage, msgs []AnthropicMe
 	}
 
 	for _, m := range msgs {
-		items, err := anthropicMsgToResponsesItems(m)
+		items, err := anthropicMsgToResponsesItemsWithReplayPolicy(m, policy)
 		if err != nil {
 			return nil, err
 		}
@@ -201,11 +214,15 @@ func isAnthropicBillingHeaderText(text string) bool {
 // anthropicMsgToResponsesItems converts a single Anthropic message into one
 // or more Responses API input items.
 func anthropicMsgToResponsesItems(m AnthropicMessage) ([]ResponsesInputItem, error) {
+	return anthropicMsgToResponsesItemsWithReplayPolicy(m, ResponsesReplayPolicy{})
+}
+
+func anthropicMsgToResponsesItemsWithReplayPolicy(m AnthropicMessage, policy ResponsesReplayPolicy) ([]ResponsesInputItem, error) {
 	switch m.Role {
 	case "user":
 		return anthropicUserToResponses(m.Content)
 	case "assistant":
-		return anthropicAssistantToResponses(m.Content)
+		return anthropicAssistantToResponsesWithReplayPolicy(m.Content, policy)
 	case "system":
 		// Mid-conversation system turns (e.g. hook output) keep system-level
 		// authority: Responses uses developer for them, not user.
@@ -291,10 +308,52 @@ func anthropicUserToResponses(raw json.RawMessage) ([]ResponsesInputItem, error)
 // anthropicAssistantToResponses handles an Anthropic assistant message.
 // Text content → assistant message with output_text parts.
 // tool_use blocks → function_call items.
-// thinking blocks with signature → reasoning items (encrypted_content) so
-// multi-turn Grok/Codex prompt cache can reuse prior reasoning prefixes.
+// thinking blocks with an accepted signature → reasoning items
+// (encrypted_content) so multi-turn prompt cache can reuse prior prefixes.
 // thinking without signature remains ignored (not accepted as plain text input).
 func anthropicAssistantToResponses(raw json.RawMessage) ([]ResponsesInputItem, error) {
+	return anthropicAssistantToResponsesWithReplayPolicy(raw, ResponsesReplayPolicy{})
+}
+
+func anthropicAssistantToResponsesWithReplayPolicy(raw json.RawMessage, policy ResponsesReplayPolicy) ([]ResponsesInputItem, error) {
+	items, err := anthropicAssistantToResponsesItems(raw, policy)
+	if err != nil {
+		return nil, err
+	}
+	if policy.EmitAssistantPhase {
+		labelAssistantPhases(items)
+	}
+	return items, nil
+}
+
+// labelAssistantPhases derives a phase for each assistant text message item.
+// A message that also calls tools is mid-turn narration, so every text item is
+// commentary; otherwise only the last text item is the final answer. Reasoning
+// and function_call items never carry a phase.
+func labelAssistantPhases(items []ResponsesInputItem) {
+	hasToolUse := false
+	last := -1
+	for i, item := range items {
+		switch item.Type {
+		case "function_call":
+			hasToolUse = true
+		case "message":
+			last = i
+		}
+	}
+	for i := range items {
+		if items[i].Type != "message" {
+			continue
+		}
+		if i == last && !hasToolUse {
+			items[i].Phase = ResponsesPhaseFinalAnswer
+		} else {
+			items[i].Phase = ResponsesPhaseCommentary
+		}
+	}
+}
+
+func anthropicAssistantToResponsesItems(raw json.RawMessage, policy ResponsesReplayPolicy) ([]ResponsesInputItem, error) {
 	// Try plain string.
 	var s string
 	if err := json.Unmarshal(raw, &s); err == nil {
@@ -312,60 +371,74 @@ func anthropicAssistantToResponses(raw json.RawMessage) ([]ResponsesInputItem, e
 	}
 
 	var items []ResponsesInputItem
-
-	// Preserve turn order: reasoning → assistant text → tool calls. xAI/Codex
-	// multi-turn cache and tool continuations expect reasoning before the
-	// assistant message that followed it.
-	for _, b := range blocks {
-		if b.Type != "thinking" {
-			continue
+	var textParts []string
+	flushText := func() error {
+		if len(textParts) == 0 {
+			return nil
 		}
-		sig := strings.TrimSpace(b.Signature)
-		// Only replay provider ciphertext. Skip GPT/Codex-style gAAAA blobs and
-		// empty placeholders — xAI returns 400 on decrypt for foreign signatures.
-		if sig == "" || strings.HasPrefix(sig, "gAAAA") {
-			continue
-		}
-		// CC Switch carries a JSON reasoning item in this versioned envelope,
-		// not provider ciphertext. Ignore the foreign state when resuming directly.
-		if strings.HasPrefix(sig, "ccswitch-openai-reasoning-v1:") {
-			continue
-		}
-		items = append(items, ResponsesInputItem{
-			Type:             "reasoning",
-			EncryptedContent: sig,
-		})
-	}
-
-	// Text content → assistant message with output_text content parts.
-	text := extractAnthropicTextFromBlocks(blocks)
-	if text != "" {
-		parts := []ResponsesContentPart{{Type: "output_text", Text: text}}
+		parts := []ResponsesContentPart{{Type: "output_text", Text: strings.Join(textParts, "\n\n")}}
 		partsJSON, err := json.Marshal(parts)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		items = append(items, ResponsesInputItem{Type: "message", Role: "assistant", Content: partsJSON})
+		textParts = nil
+		return nil
 	}
 
-	// tool_use → function_call items.
 	for _, b := range blocks {
-		if b.Type != "tool_use" {
+		if b.Type == "text" && b.Text != "" {
+			textParts = append(textParts, b.Text)
 			continue
 		}
-		args := "{}"
-		if len(b.Input) > 0 {
-			args = string(b.Input)
+		if err := flushText(); err != nil {
+			return nil, err
 		}
-		fcID := toResponsesCallID(b.ID)
-		items = append(items, ResponsesInputItem{
-			Type:      "function_call",
-			CallID:    fcID,
-			Name:      b.Name,
-			Arguments: args,
-		})
+		switch b.Type {
+		case "thinking":
+			sig := b.Signature
+			if trimmed := strings.TrimSpace(sig); trimmed == "" || strings.HasPrefix(trimmed, "ccswitch-openai-reasoning-v1:") {
+				continue
+			}
+			isGPT := strings.HasPrefix(strings.TrimSpace(sig), "gAAAA")
+			var summary *[]ResponsesSummary
+			if policy.AllowGPTReasoning {
+				if !strings.HasPrefix(sig, "gAAAA") || len(sig) > 1<<20 || strings.IndexFunc(sig, unicode.IsControl) >= 0 {
+					continue
+				}
+				parts := []ResponsesSummary{}
+				if b.Thinking != "" {
+					parts = append(parts, ResponsesSummary{Type: "summary_text", Text: b.Thinking})
+				}
+				summary = &parts
+			} else {
+				// Foreign GPT ciphertext cannot be decrypted on legacy provider paths.
+				if isGPT {
+					continue
+				}
+				sig = strings.TrimSpace(sig)
+			}
+			items = append(items, ResponsesInputItem{
+				Type:             "reasoning",
+				EncryptedContent: sig,
+				Summary:          summary,
+			})
+		case "tool_use":
+			args := "{}"
+			if len(b.Input) > 0 {
+				args = string(b.Input)
+			}
+			items = append(items, ResponsesInputItem{
+				Type:      "function_call",
+				CallID:    toResponsesCallID(b.ID),
+				Name:      b.Name,
+				Arguments: args,
+			})
+		}
 	}
-
+	if err := flushText(); err != nil {
+		return nil, err
+	}
 	return items, nil
 }
 
@@ -412,13 +485,21 @@ func anthropicImageToDataURI(src *AnthropicImageSource) string {
 // field, plus any image parts that must be sent in a separate user message
 // (the Responses API output field only accepts strings).
 func convertToolResultOutput(b AnthropicContentBlock) (string, []ResponsesContentPart) {
-	if len(b.Content) == 0 {
+	text, imageParts := convertToolResultContent(b.Content, true)
+	if b.IsError {
+		text = "[tool_error]\n" + text
+	}
+	return text, imageParts
+}
+
+func convertToolResultContent(content json.RawMessage, includeReferences bool) (string, []ResponsesContentPart) {
+	if len(content) == 0 {
 		return "(empty)", nil
 	}
 
 	// Try plain string content.
 	var s string
-	if err := json.Unmarshal(b.Content, &s); err == nil {
+	if err := json.Unmarshal(content, &s); err == nil {
 		if s == "" {
 			s = "(empty)"
 		}
@@ -427,7 +508,7 @@ func convertToolResultOutput(b AnthropicContentBlock) (string, []ResponsesConten
 
 	// Array of content blocks — may contain text and/or images.
 	var inner []AnthropicContentBlock
-	if err := json.Unmarshal(b.Content, &inner); err != nil {
+	if err := json.Unmarshal(content, &inner); err != nil {
 		return "(empty)", nil
 	}
 
@@ -443,6 +524,11 @@ func convertToolResultOutput(b AnthropicContentBlock) (string, []ResponsesConten
 		case "image":
 			if uri := anthropicImageToDataURI(ib.Source); uri != "" {
 				imageParts = append(imageParts, ResponsesContentPart{Type: "input_image", ImageURL: uri})
+			}
+		case "tool_reference":
+			if includeReferences {
+				nameJSON, _ := json.Marshal(ib.ToolName)
+				textParts = append(textParts, "tool_reference: "+string(nameJSON))
 			}
 		}
 	}
@@ -526,7 +612,12 @@ func boolPtr(v bool) *bool {
 // request until someone edited this line.
 func isReasoningModel(model string) bool {
 	major, ok := openAIModelGeneration(model)
-	return (ok && major >= 5) || openai.IsGPT6SolOrLunaModelSpelling(model)
+	return (ok && major >= 5) ||
+		openai.IsGPT6SolOrLunaModelSpelling(model) ||
+		openai.IsGPT61SolModelSpelling(model) ||
+		openai.IsGPT61TerraModelSpelling(model) ||
+		openai.GPT62ModelID(model) != "" ||
+		openai.GPT63ModelID(model) != ""
 }
 
 // openAIModelGeneration extracts N from a "gpt-N[.M][-suffix]" model id.
