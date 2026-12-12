@@ -242,7 +242,7 @@ func TestResponsesEventToAnthropicEvents_LeavesTerminalOutputAloneOnceTextStream
 }
 
 // When nothing streamed, every output_text part of the terminal payload is
-// recovered, merged into one block the way contiguous streamed text is.
+// recovered, preserving the original content part boundaries.
 func TestResponsesEventToAnthropicEvents_RecoversEveryTerminalPartWhenNothingStreamed(t *testing.T) {
 	events := feedResponsesEvents(
 		responsesCreated(),
@@ -261,7 +261,7 @@ func TestResponsesEventToAnthropicEvents_RecoversEveryTerminalPartWhenNothingStr
 			starts++
 		}
 	}
-	assert.Equal(t, 1, starts, "contiguous recovered text belongs in one block")
+	assert.Equal(t, 2, starts, "distinct content parts retain their boundaries")
 }
 
 // A turn that produced only a tool call must stay text-free: the terminal
@@ -502,7 +502,7 @@ func TestResponsesEventToAnthropicEvents_RecoversEveryTerminalMessageItem(t *tes
 			Output: []ResponsesOutput{
 				{Type: "reasoning"},
 				{Type: "message", Role: "assistant", Content: []ResponsesContentPart{{Type: "output_text", Text: "first"}}},
-				{Type: "function_call", CallID: "call_1", Name: "lookup"},
+				{Type: "function_call", CallID: "call_1", Name: "lookup", Arguments: `{}`},
 				{Type: "message", Role: "assistant", Content: []ResponsesContentPart{{Type: "output_text", Text: "second"}}},
 			},
 		}},

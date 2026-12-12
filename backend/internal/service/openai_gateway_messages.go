@@ -153,10 +153,17 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	}
 
 	// 3. Convert Anthropic → Responses after compatibility-only replay guard.
+	// Resolve replay policy from the selected account and final mapped model.
+	replayPolicy := apicompat.ResponsesReplayPolicy{}
+	if s.cfg != nil && account.Platform == PlatformOpenAI && isOpenAICodexReasoningGPTModel(upstreamModel) {
+		replayPolicy.AllowGPTReasoning = s.cfg.Gateway.OpenAIMessagesReasoningReplayEnabled
+		replayPolicy.EmitAssistantPhase = s.cfg.Gateway.OpenAIMessagesAssistantPhaseEnabled
+	}
 	anthropicReq.Model = upstreamModel
 	responsesReq, err := apicompat.AnthropicToResponsesWithOptions(&anthropicReq, apicompat.AnthropicToResponsesOptions{
 		MinOutputTokens:                configuredMinOutputTokens(s.cfg),
 		DeferReasoningEffortValidation: true,
+		ReplayPolicy:                   replayPolicy,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("convert anthropic to responses: %w", err)
@@ -705,6 +712,7 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponse(
 	acc.SupplementResponseOutput(finalResponse)
 
 	anthropicResp := apicompat.ResponsesToAnthropic(finalResponse, compositeClientModel(c.Request.Context(), originalModel))
+	logOpenAIMessagesPhaseAgreement(requestID, upstreamModel, apicompat.ResponsesPhaseAgreementOf(finalResponse))
 
 	if s.responseHeaderFilter != nil {
 		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
@@ -1035,7 +1043,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 // handleAnthropicStreamingResponse reads Responses SSE events from upstream,
 // converts each to Anthropic SSE events, and writes them to the client.
 // When StreamKeepaliveInterval is configured, it uses a goroutine + channel
-// pattern to send Anthropic ping events during periods of upstream silence,
+// pattern to send Anthropic ping events during periods of downstream silence,
 // preventing proxy/client timeout disconnections.
 func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 	resp *http.Response,
@@ -1058,6 +1066,11 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 	firstChunk := true
 	clientDisconnected := false
 	clientOutputStarted := false
+	lastDownstreamFlushAt := time.Now()
+	flushDownstream := func() {
+		c.Writer.Flush()
+		lastDownstreamFlushAt = time.Now()
+	}
 	var streamFailoverErr error
 	var streamNonFailoverErr error
 	terminalEventType := ""
@@ -1133,7 +1146,34 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 	// would have seen without holding.
 	releaseHeld := func() {
 		if held.Len() > 0 && !clientDisconnected && emit("", true) == nil {
-			c.Writer.Flush()
+			flushDownstream()
+		}
+	}
+
+	writePreContentError := func(status int, errType, message string) {
+		writeAnthropicErrorWithFlush(c, status, errType, message, flushDownstream)
+		clientOutputStarted = true
+	}
+
+	conversionError := func(err error) {
+		const message = "Failed to convert upstream response stream"
+		logger.L().Warn("openai messages stream: conversion failed", zap.Error(err), zap.String("request_id", requestID))
+		s.recordOpenAIMessagesStreamUpstreamError(c, account, requestID, "stream_conversion_error", message)
+		streamNonFailoverErr = fmt.Errorf("upstream response conversion failed: %w", err)
+		if clientDisconnected {
+			return
+		}
+		if !clientOutputStarted {
+			// Use the pre-content error writer, without releasing the held
+			// prelude or publishing this attempt's account headers.
+			held.Reset()
+			writePreContentError(http.StatusBadGateway, "api_error", message)
+			return
+		}
+		if err := emit(buildAnthropicStreamErrorSSE("api_error", message), true); err == nil {
+			flushDownstream()
+		} else {
+			clientDisconnected = true
 		}
 	}
 
@@ -1196,7 +1236,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 							clientMsg = "Request blocked by upstream cyber-security policy"
 						}
 						if emit(buildAnthropicStreamErrorSSE("invalid_request_error", clientMsg), true) == nil {
-							c.Writer.Flush()
+							flushDownstream()
 						}
 						clientDisconnected = true
 					}
@@ -1230,10 +1270,9 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 				}
 				if !clientDisconnected {
 					if !clientOutputStarted && held.Len() == 0 {
-						writeAnthropicError(c, errStatus, errType, errMsg)
-						clientOutputStarted = true
+						writePreContentError(errStatus, errType, errMsg)
 					} else if emit(buildAnthropicStreamErrorSSE(errType, errMsg), true) == nil {
-						c.Writer.Flush()
+						flushDownstream()
 					}
 				}
 				streamNonFailoverErr = fmt.Errorf("upstream response failed: %s", errMsg)
@@ -1241,8 +1280,16 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 			}
 		}
 
-		// Convert to Anthropic events
+		// Usage is parsed above even when downstream delivery has ended. Do not
+		// let converter errors on undeliverable content interrupt that drain.
+		if clientDisconnected {
+			return isTerminalEvent
+		}
 		events := apicompat.ResponsesEventToAnthropicEvents(&event, state)
+		if state.Err != nil {
+			conversionError(state.Err)
+			return true
+		}
 		if !clientDisconnected {
 			for _, evt := range events {
 				sse, err := apicompat.ResponsesAnthropicEventToSSE(evt)
@@ -1265,7 +1312,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 		// gin's Flush commits the 200 header first; flushing while the prelude
 		// is held would make the attempt ineligible for failover.
 		if clientOutputStarted && len(events) > 0 && !clientDisconnected {
-			c.Writer.Flush()
+			flushDownstream()
 		}
 		return isTerminalEvent
 	}
@@ -1278,7 +1325,13 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 		if streamNonFailoverErr != nil {
 			return resultWithUsage(), streamNonFailoverErr
 		}
-		if finalEvents := apicompat.FinalizeResponsesAnthropicStream(state); len(finalEvents) > 0 && !clientDisconnected {
+		finalEvents := apicompat.FinalizeResponsesAnthropicStream(state)
+		if state.Err != nil {
+			conversionError(state.Err)
+			return resultWithUsage(), streamNonFailoverErr
+		}
+		logOpenAIMessagesPhaseAgreement(requestID, upstreamModel, state.PhaseAgreement())
+		if len(finalEvents) > 0 && !clientDisconnected {
 			for _, evt := range finalEvents {
 				sse, err := apicompat.ResponsesAnthropicEventToSSE(evt)
 				if err != nil {
@@ -1293,7 +1346,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 				}
 			}
 			if !clientDisconnected {
-				c.Writer.Flush()
+				flushDownstream()
 			}
 		}
 		logOpenAISuccessMissingUsage(c.Request.Context(), c, account, resp, &usage, terminalEventType, clientDisconnected)
@@ -1412,7 +1465,6 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 	if keepaliveTicker != nil {
 		keepaliveCh = keepaliveTicker.C
 	}
-	lastDataAt := time.Now()
 	var parser openAICompatSSEFrameParser
 
 	for {
@@ -1438,7 +1490,6 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 				releaseHeld()
 				return resultWithUsage(), fmt.Errorf("stream usage incomplete: %w", ev.err)
 			}
-			lastDataAt = time.Now()
 			line := ev.line
 			if isOpenAICompatDoneSentinelLine(line) {
 				return missingTerminalErr()
@@ -1474,7 +1525,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 			// While the prelude is held nothing else reaches the client, so every
 			// tick pings. Account headers stay private and the bytes count as
 			// keepalive: the attempt that finally answers may be another one.
-			if clientOutputStarted && time.Since(lastDataAt) < keepaliveInterval {
+			if clientOutputStarted && time.Since(lastDownstreamFlushAt) < keepaliveInterval {
 				continue
 			}
 			if clientOutputStarted {
@@ -1494,7 +1545,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 			if !clientOutputStarted {
 				recordOpenAIStreamKeepaliveBytes(c, n)
 			}
-			c.Writer.Flush()
+			flushDownstream()
 		}
 	}
 }
@@ -1504,10 +1555,14 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 // body would be unreadable to the client's SSE parser, so the error is written
 // as an SSE error event instead.
 func writeAnthropicError(c *gin.Context, statusCode int, errType, message string) {
+	writeAnthropicErrorWithFlush(c, statusCode, errType, message, c.Writer.Flush)
+}
+
+func writeAnthropicErrorWithFlush(c *gin.Context, statusCode int, errType, message string, flush func()) {
 	MarkResponseCommitted(c)
 	if c.Writer.Written() && strings.HasPrefix(c.Writer.Header().Get("Content-Type"), "text/event-stream") {
 		if _, err := fmt.Fprint(c.Writer, buildAnthropicStreamErrorSSE(errType, message)); err == nil {
-			c.Writer.Flush()
+			flush()
 		}
 		return
 	}
@@ -1551,4 +1606,19 @@ func copyOpenAIUsageFromResponsesUsage(usage *apicompat.ResponsesUsage) OpenAIUs
 		result.CacheReadInputTokens = usage.InputTokensDetails.CachedTokens
 	}
 	return result
+}
+
+// logOpenAIMessagesPhaseAgreement records how often upstream-reported assistant
+// phases match the bridge's derived rule. Observation only; never affects the response.
+func logOpenAIMessagesPhaseAgreement(requestID, upstreamModel string, agreement apicompat.ResponsesPhaseAgreement) {
+	if agreement.Observed == 0 {
+		return
+	}
+	logger.L().Debug("openai messages: assistant phase agreement",
+		zap.String("request_id", requestID),
+		zap.String("upstream_model", upstreamModel),
+		zap.Int("observed", agreement.Observed),
+		zap.Int("agree", agreement.Agree),
+		zap.Int("disagree", agreement.Disagree),
+	)
 }

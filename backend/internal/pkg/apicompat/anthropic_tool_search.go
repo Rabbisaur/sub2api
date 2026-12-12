@@ -62,7 +62,7 @@ func ApplyNativeToolSearch(req *AnthropicRequest, out *ResponsesRequest) error {
 	}
 	out.Tools = tools
 
-	revealed := toolSearchReveals(req.Messages)
+	revealed, resultText := toolSearchReveals(req.Messages)
 	if len(revealed) == 0 {
 		return nil
 	}
@@ -133,8 +133,11 @@ func ApplyNativeToolSearch(req *AnthropicRequest, out *ResponsesRequest) error {
 				"status":    "completed",
 				"tools":     loaded,
 			}
-			if item.Output != "" && item.Output != emptyToolResultOutput {
-				pendingText = append(pendingText, item.Output)
+			// References already travel as native schemas, and the native
+			// result text is the original user-facing text, not the fallback
+			// function_call_output encoding.
+			if text := resultText[item.CallID]; text != "" && text != emptyToolResultOutput {
+				pendingText = append(pendingText, text)
 			}
 		default:
 			rewritten = append(rewritten, raw)
@@ -201,8 +204,9 @@ func forcesHiddenTool(raw json.RawMessage, deferred map[string]bool) bool {
 
 // toolSearchReveals maps each ToolSearch tool_use id in the history to the
 // tool names its tool_result referenced, first occurrence first.
-func toolSearchReveals(msgs []AnthropicMessage) map[string][]string {
+func toolSearchReveals(msgs []AnthropicMessage) (map[string][]string, map[string]string) {
 	reveals := make(map[string][]string)
+	resultText := make(map[string]string)
 	for _, m := range msgs {
 		var blocks []AnthropicContentBlock
 		if json.Unmarshal(m.Content, &blocks) != nil {
@@ -217,6 +221,7 @@ func toolSearchReveals(msgs []AnthropicMessage) map[string][]string {
 				if _, isSearch := reveals[id]; !isSearch {
 					continue
 				}
+				resultText[id], _ = convertToolResultContent(b.Content, false)
 				var inner []AnthropicContentBlock
 				_ = json.Unmarshal(b.Content, &inner)
 				seen := make(map[string]bool)
@@ -229,7 +234,7 @@ func toolSearchReveals(msgs []AnthropicMessage) map[string][]string {
 			}
 		}
 	}
-	return reveals
+	return reveals, resultText
 }
 
 // toolSearchCallToolUse turns an upstream tool_search_call back into the
@@ -252,20 +257,4 @@ func jsonObjectOrEmpty(raw string) json.RawMessage {
 		return json.RawMessage(`{}`)
 	}
 	return json.RawMessage(raw)
-}
-
-func resToAnthHandleToolSearchDone(evt *ResponsesStreamEvent, state *ResponsesEventToAnthropicState) []AnthropicStreamEvent {
-	events := closeCurrentBlock(state)
-	block := toolSearchCallToolUse(*evt.Item)
-	input := block.Input
-	block.Input = json.RawMessage(`{}`)
-	idx := state.ContentBlockIndex
-	state.HasToolCall = true
-	events = append(events,
-		AnthropicStreamEvent{Type: "content_block_start", Index: &idx, ContentBlock: &block},
-		AnthropicStreamEvent{Type: "content_block_delta", Index: &idx, Delta: &AnthropicDelta{Type: "input_json_delta", PartialJSON: string(input)}},
-		AnthropicStreamEvent{Type: "content_block_stop", Index: &idx},
-	)
-	state.ContentBlockIndex++
-	return events
 }

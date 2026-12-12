@@ -120,7 +120,6 @@ func TestCalculateOpenAIRecordUsageCost_Qwen3RerankerFallback(t *testing.T) {
 }
 
 func TestResponsesStreamingFromNativeAnthropic_ClientDisconnectDrainsUsage(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	svc := newNativeAnthropicHangTestService(5)
 
 	rec := httptest.NewRecorder()
@@ -151,7 +150,6 @@ func TestResponsesStreamingFromNativeAnthropic_ClientDisconnectDrainsUsage(t *te
 }
 
 func TestResponsesStreamingFromNativeAnthropic_NormalizesTerminalUsage(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 
 	tests := []struct {
 		name              string

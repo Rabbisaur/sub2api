@@ -914,3 +914,11 @@ func TestGPT63CodexCatalogPriorityAudioAndCapabilities(t *testing.T) {
 		})
 	}
 }
+
+func TestGPT63MessagesReasoningReplayEligibility(t *testing.T) {
+	for _, model := range []string{"gpt-6.3-astra", "gpt-6.3-astra-2026-12-11"} {
+		t.Run(model, func(t *testing.T) {
+			require.True(t, isOpenAICodexReasoningGPTModel(model))
+		})
+	}
+}

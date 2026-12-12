@@ -115,7 +115,6 @@ func TestEnforceCacheControlLimit_MimicPathKeepsClient1hBreakpointValid(t *testi
 }
 
 func TestForwardCountTokens_MimicPathKeepsClient1hBreakpointValid(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)

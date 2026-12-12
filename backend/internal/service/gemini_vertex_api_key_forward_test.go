@@ -58,7 +58,6 @@ func requireVertexAPIKeyAuth(t *testing.T, req *http.Request) {
 }
 
 func TestGeminiForwardNative_VertexAPIKeyWithoutProjectUsesExpressEndpoint(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	svc, httpStub := newGeminiVertexAPIKeyTestService()
 	c, _ := newGeminiNativeTestContext(t)
 
@@ -72,7 +71,6 @@ func TestGeminiForwardNative_VertexAPIKeyWithoutProjectUsesExpressEndpoint(t *te
 }
 
 func TestGeminiMessagesCompatServiceForward_VertexAPIKeyWithProjectUsesProjectEndpoint(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	svc, httpStub := newGeminiVertexAPIKeyTestService()
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
@@ -86,7 +84,6 @@ func TestGeminiMessagesCompatServiceForward_VertexAPIKeyWithProjectUsesProjectEn
 }
 
 func TestGeminiForwardAsChatCompletions_VertexAPIKeyUsesAPIKeyHeader(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	svc, httpStub := newGeminiVertexAPIKeyTestService()
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)

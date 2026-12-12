@@ -384,9 +384,13 @@ type ResponsesInputItem struct {
 	// Role-based messages (developer/system/user/assistant)
 	Role    string          `json:"role,omitempty"`
 	Content json.RawMessage `json:"content,omitempty"` // string or []ResponsesContentPart
+	// Phase labels an assistant message: "commentary" | "final_answer".
+	// Derived by the bridge only when ResponsesReplayPolicy.EmitAssistantPhase is set.
+	Phase string `json:"phase,omitempty"`
 
 	// type=reasoning (multi-turn replay of encrypted reasoning)
-	EncryptedContent string `json:"encrypted_content,omitempty"`
+	EncryptedContent string              `json:"encrypted_content,omitempty"`
+	Summary          *[]ResponsesSummary `json:"summary,omitempty"`
 
 	// type=function_call
 	CallID    string `json:"call_id,omitempty"`
@@ -548,6 +552,8 @@ type ResponsesOutput struct {
 	Role    string                 `json:"role,omitempty"`
 	Content []ResponsesContentPart `json:"content,omitempty"`
 	Status  string                 `json:"status,omitempty"`
+	// Phase is set by upstream on assistant messages: "commentary" | "final_answer".
+	Phase string `json:"phase,omitempty"`
 
 	// type=reasoning
 	EncryptedContent string             `json:"encrypted_content,omitempty"`

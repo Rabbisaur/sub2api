@@ -595,8 +595,7 @@ func TestStreamingTextOnly(t *testing.T) {
 	events = ResponsesEventToAnthropicEvents(&ResponsesStreamEvent{
 		Type: "response.output_text.done",
 	}, state)
-	require.Len(t, events, 1)
-	assert.Equal(t, "content_block_stop", events[0].Type)
+	require.Empty(t, events)
 
 	// 6. completed
 	events = ResponsesEventToAnthropicEvents(&ResponsesStreamEvent{
@@ -606,7 +605,9 @@ func TestStreamingTextOnly(t *testing.T) {
 			Usage:  &ResponsesUsage{InputTokens: 10, OutputTokens: 5},
 		},
 	}, state)
-	require.Len(t, events, 2) // message_delta + message_stop
+	require.Len(t, events, 3)
+	assert.Equal(t, "content_block_stop", events[0].Type)
+	events = events[1:]
 	assert.Equal(t, "message_delta", events[0].Type)
 	assert.Equal(t, "end_turn", events[0].Delta.StopReason)
 	assert.Equal(t, 10, events[0].Usage.InputTokens)
@@ -625,7 +626,9 @@ func TestResponsesEventToAnthropicEvents_ResponseDone(t *testing.T) {
 			Usage:  &ResponsesUsage{InputTokens: 12, OutputTokens: 4},
 		},
 	}, state)
-	require.Len(t, events, 2)
+	require.Len(t, events, 3)
+	assert.Equal(t, "message_start", events[0].Type)
+	events = events[1:]
 	assert.Equal(t, "message_delta", events[0].Type)
 	assert.Equal(t, "end_turn", events[0].Delta.StopReason)
 	assert.Equal(t, 12, events[0].Usage.InputTokens)
@@ -652,7 +655,9 @@ func TestResponsesEventToAnthropicEvents_TopLevelTerminalUsage(t *testing.T) {
 		},
 	}, state)
 
-	require.Len(t, events, 2)
+	require.Len(t, events, 3)
+	assert.Equal(t, "message_start", events[0].Type)
+	events = events[1:]
 	assert.Equal(t, "message_delta", events[0].Type)
 	require.NotNil(t, events[0].Usage)
 	assert.Equal(t, 15, events[0].Usage.InputTokens)
@@ -673,7 +678,9 @@ func TestResponsesEventToAnthropicEvents_ResponseDoneIncomplete(t *testing.T) {
 			Usage:             &ResponsesUsage{InputTokens: 12, OutputTokens: 4},
 		},
 	}, state)
-	require.Len(t, events, 2)
+	require.Len(t, events, 3)
+	assert.Equal(t, "message_start", events[0].Type)
+	events = events[1:]
 	assert.Equal(t, "message_delta", events[0].Type)
 	assert.Equal(t, "max_tokens", events[0].Delta.StopReason)
 	assert.Equal(t, "message_stop", events[1].Type)
@@ -712,161 +719,69 @@ func TestStreamingCachedTokensUseAnthropicInputSemantics(t *testing.T) {
 
 func TestStreamingToolCall(t *testing.T) {
 	state := NewResponsesEventToAnthropicState()
-
-	// 1. response.created
-	ResponsesEventToAnthropicEvents(&ResponsesStreamEvent{
-		Type:     "response.created",
-		Response: &ResponsesResponse{ID: "resp_2", Model: "gpt-5.2"},
-	}, state)
-
-	// 2. function_call added
-	events := ResponsesEventToAnthropicEvents(&ResponsesStreamEvent{
-		Type:        "response.output_item.added",
-		OutputIndex: 0,
-		Item:        &ResponsesOutput{Type: "function_call", CallID: "call_1", Name: "get_weather"},
-	}, state)
-	require.Len(t, events, 1)
-	assert.Equal(t, "content_block_start", events[0].Type)
+	ResponsesEventToAnthropicEvents(responsesCreated(), state)
+	require.Empty(t, ResponsesEventToAnthropicEvents(&ResponsesStreamEvent{Type: "response.output_item.added", Item: &ResponsesOutput{Type: "function_call", Name: "get_weather", CallID: "call_1"}}, state))
+	require.Empty(t, ResponsesEventToAnthropicEvents(&ResponsesStreamEvent{Type: "response.function_call_arguments.delta", Delta: `{"city":`}, state))
+	require.Empty(t, ResponsesEventToAnthropicEvents(&ResponsesStreamEvent{Type: "response.function_call_arguments.done", Arguments: `{"city":"Tokyo"}`}, state))
+	events := ResponsesEventToAnthropicEvents(&ResponsesStreamEvent{Type: "response.output_item.done", Item: &ResponsesOutput{Type: "function_call", Name: "get_weather", CallID: "call_1", Arguments: `{"city":"Tokyo"}`}}, state)
+	require.NoError(t, state.Err)
+	require.Len(t, events, 3)
 	assert.Equal(t, "tool_use", events[0].ContentBlock.Type)
 	assert.Equal(t, "call_1", events[0].ContentBlock.ID)
-
-	// 3. arguments delta
-	events = ResponsesEventToAnthropicEvents(&ResponsesStreamEvent{
-		Type:        "response.function_call_arguments.delta",
-		OutputIndex: 0,
-		Delta:       `{"city":`,
-	}, state)
-	require.Len(t, events, 1)
-	assert.Equal(t, "content_block_delta", events[0].Type)
-	assert.Equal(t, "input_json_delta", events[0].Delta.Type)
-	assert.Equal(t, `{"city":`, events[0].Delta.PartialJSON)
-
-	// 4. arguments done
-	events = ResponsesEventToAnthropicEvents(&ResponsesStreamEvent{
-		Type: "response.function_call_arguments.done",
-	}, state)
-	require.Len(t, events, 1)
-	assert.Equal(t, "content_block_stop", events[0].Type)
-
-	// 5. completed with tool_calls
-	events = ResponsesEventToAnthropicEvents(&ResponsesStreamEvent{
-		Type: "response.completed",
-		Response: &ResponsesResponse{
-			Status: "completed",
-			Usage:  &ResponsesUsage{InputTokens: 20, OutputTokens: 10},
-		},
-	}, state)
+	assert.JSONEq(t, `{"city":"Tokyo"}`, events[1].Delta.PartialJSON)
+	requireAnthropicBlockLifecycle(t, events)
+	events = ResponsesEventToAnthropicEvents(&ResponsesStreamEvent{Type: "response.completed", Response: &ResponsesResponse{Status: "completed", Usage: &ResponsesUsage{InputTokens: 20, OutputTokens: 10}}}, state)
 	require.Len(t, events, 2)
 	assert.Equal(t, "tool_use", events[0].Delta.StopReason)
+	assert.Equal(t, 20, events[0].Usage.InputTokens)
+	assert.Equal(t, 10, events[0].Usage.OutputTokens)
 }
 
 func TestStreamingToolCallStopReasonSurvivesLaterText(t *testing.T) {
-	state := NewResponsesEventToAnthropicState()
-
-	ResponsesEventToAnthropicEvents(&ResponsesStreamEvent{
-		Type:     "response.created",
-		Response: &ResponsesResponse{ID: "resp_tool_then_text", Model: "gpt-5.5"},
-	}, state)
-
-	events := ResponsesEventToAnthropicEvents(&ResponsesStreamEvent{
-		Type:        "response.output_item.added",
-		OutputIndex: 0,
-		Item:        &ResponsesOutput{Type: "function_call", CallID: "call_todo", Name: "TodoWrite"},
-	}, state)
-	require.Len(t, events, 1)
-	assert.Equal(t, "content_block_start", events[0].Type)
-
-	events = ResponsesEventToAnthropicEvents(&ResponsesStreamEvent{
-		Type:        "response.function_call_arguments.done",
-		OutputIndex: 0,
-		Arguments:   `{"todos":[{"content":"review changes","status":"in_progress","activeForm":"reviewing changes"}]}`,
-	}, state)
-	require.Len(t, events, 2)
-	assert.Equal(t, "content_block_delta", events[0].Type)
-	assert.Equal(t, "content_block_stop", events[1].Type)
-
-	events = ResponsesEventToAnthropicEvents(&ResponsesStreamEvent{
-		Type:        "response.output_text.delta",
-		OutputIndex: 1,
-		Delta:       "I will continue after the task list updates.",
-	}, state)
-	require.Len(t, events, 2)
-	assert.Equal(t, "content_block_start", events[0].Type)
-	assert.Equal(t, "content_block_delta", events[1].Type)
-
-	events = ResponsesEventToAnthropicEvents(&ResponsesStreamEvent{
-		Type: "response.completed",
-		Response: &ResponsesResponse{
-			Status: "completed",
-			Usage:  &ResponsesUsage{InputTokens: 20, OutputTokens: 10},
-		},
-	}, state)
-	require.Len(t, events, 3)
-	assert.Equal(t, "content_block_stop", events[0].Type)
-	assert.Equal(t, "tool_use", events[1].Delta.StopReason)
-	assert.Equal(t, "message_stop", events[2].Type)
+	const args = `{"todos":[{"content":"review changes","status":"in_progress","activeForm":"reviewing changes"}]}`
+	events, state := bridgeConvert(t,
+		ResponsesStreamEvent{Type: "response.created"},
+		ResponsesStreamEvent{Type: "response.output_item.done", Item: &ResponsesOutput{Type: "function_call", Name: "TodoWrite", CallID: "call_todo", Arguments: args}},
+		ResponsesStreamEvent{Type: "response.output_text.delta", OutputIndex: 1, Delta: "I will continue after the task list updates."},
+		ResponsesStreamEvent{Type: "response.completed", Response: &ResponsesResponse{Status: "completed"}},
+	)
+	require.NoError(t, state.Err)
+	requireAnthropicBlockLifecycle(t, events)
+	assert.Equal(t, "I will continue after the task list updates.", collectAnthropicText(events))
+	_, values := bridgeBlockSequence(t, events)
+	require.Len(t, values, 2)
+	assert.JSONEq(t, args, values[0])
+	assert.Equal(t, "call_todo", events[1].ContentBlock.ID)
+	assert.Equal(t, "message_stop", events[len(events)-1].Type)
+	assert.Equal(t, "tool_use", events[len(events)-2].Delta.StopReason)
 }
 
 func TestStreamingToolCallDoneWithoutDeltaEmitsArguments(t *testing.T) {
+	const args = `{"command":"git -C \"/mnt/d/nodejs/other/edmt\" status --short --ignored"}`
 	state := NewResponsesEventToAnthropicState()
-
-	ResponsesEventToAnthropicEvents(&ResponsesStreamEvent{
-		Type:     "response.created",
-		Response: &ResponsesResponse{ID: "resp_bash", Model: "gpt-5.5"},
-	}, state)
-
-	events := ResponsesEventToAnthropicEvents(&ResponsesStreamEvent{
-		Type:        "response.output_item.added",
-		OutputIndex: 0,
-		Item:        &ResponsesOutput{Type: "function_call", CallID: "call_bash", Name: "Bash"},
-	}, state)
-	require.Len(t, events, 1)
-	assert.Equal(t, "content_block_start", events[0].Type)
-
-	events = ResponsesEventToAnthropicEvents(&ResponsesStreamEvent{
-		Type:        "response.function_call_arguments.done",
-		OutputIndex: 0,
-		Arguments:   `{"command":"git -C \"/mnt/d/nodejs/other/edmt\" status --short --ignored"}`,
-	}, state)
-	require.Len(t, events, 2)
-	assert.Equal(t, "content_block_delta", events[0].Type)
-	assert.Equal(t, "input_json_delta", events[0].Delta.Type)
-	assert.JSONEq(t, `{"command":"git -C \"/mnt/d/nodejs/other/edmt\" status --short --ignored"}`, events[0].Delta.PartialJSON)
-	assert.Equal(t, "content_block_stop", events[1].Type)
+	ResponsesEventToAnthropicEvents(responsesCreated(), state)
+	require.Empty(t, ResponsesEventToAnthropicEvents(&ResponsesStreamEvent{Type: "response.output_item.added", Item: &ResponsesOutput{Type: "function_call", Name: "Bash", CallID: "call_bash"}}, state))
+	require.Empty(t, ResponsesEventToAnthropicEvents(&ResponsesStreamEvent{Type: "response.function_call_arguments.done", Arguments: args}, state))
+	events := ResponsesEventToAnthropicEvents(&ResponsesStreamEvent{Type: "response.output_item.done", Item: &ResponsesOutput{Type: "function_call", Name: "Bash", CallID: "call_bash", Arguments: args}}, state)
+	require.NoError(t, state.Err)
+	require.Len(t, events, 3)
+	assert.Equal(t, "input_json_delta", events[1].Delta.Type)
+	assert.JSONEq(t, args, events[1].Delta.PartialJSON)
+	requireAnthropicBlockLifecycle(t, events)
 }
 
-func TestStreamingReadToolStreamsDeltas(t *testing.T) {
+func TestStreamingReadToolBuffersSanitizedDeltas(t *testing.T) {
+	const args = `{"file_path":"/tmp/demo.py","limit":2000,"offset":0,"pages":""}`
 	state := NewResponsesEventToAnthropicState()
-
-	ResponsesEventToAnthropicEvents(&ResponsesStreamEvent{
-		Type:     "response.created",
-		Response: &ResponsesResponse{ID: "resp_read_stream", Model: "gpt-5.5"},
-	}, state)
-
-	events := ResponsesEventToAnthropicEvents(&ResponsesStreamEvent{
-		Type:        "response.output_item.added",
-		OutputIndex: 0,
-		Item:        &ResponsesOutput{Type: "function_call", CallID: "call_read", Name: "Read"},
-	}, state)
-	require.Len(t, events, 1)
-	assert.Equal(t, "content_block_start", events[0].Type)
-
-	events = ResponsesEventToAnthropicEvents(&ResponsesStreamEvent{
-		Type:        "response.function_call_arguments.delta",
-		OutputIndex: 0,
-		Delta:       `{"file_path":"/tmp/demo.py","limit":2000,"offset":0,"pages":""}`,
-	}, state)
-	require.Len(t, events, 1, "Read tool deltas must be streamed like any other tool")
-	assert.Equal(t, "content_block_delta", events[0].Type)
-	assert.Equal(t, "input_json_delta", events[0].Delta.Type)
-
-	events = ResponsesEventToAnthropicEvents(&ResponsesStreamEvent{
-		Type:        "response.function_call_arguments.done",
-		OutputIndex: 0,
-		Arguments:   `{"file_path":"/tmp/demo.py","limit":2000,"offset":0,"pages":""}`,
-	}, state)
-	require.Len(t, events, 1, "after streaming deltas, .done should just close the block")
-	assert.Equal(t, "content_block_stop", events[0].Type)
+	ResponsesEventToAnthropicEvents(responsesCreated(), state)
+	require.Empty(t, ResponsesEventToAnthropicEvents(&ResponsesStreamEvent{Type: "response.output_item.added", Item: &ResponsesOutput{Type: "function_call", Name: "Read", CallID: "call_read"}}, state))
+	require.Empty(t, ResponsesEventToAnthropicEvents(&ResponsesStreamEvent{Type: "response.function_call_arguments.delta", Delta: args}, state))
+	require.Empty(t, ResponsesEventToAnthropicEvents(&ResponsesStreamEvent{Type: "response.function_call_arguments.done", Arguments: args}, state))
+	events := ResponsesEventToAnthropicEvents(&ResponsesStreamEvent{Type: "response.output_item.done", Item: &ResponsesOutput{Type: "function_call", Name: "Read", CallID: "call_read", Arguments: args}}, state)
+	require.NoError(t, state.Err)
+	require.Len(t, events, 3)
+	assert.JSONEq(t, `{"file_path":"/tmp/demo.py","limit":2000,"offset":0}`, events[1].Delta.PartialJSON)
+	requireAnthropicBlockLifecycle(t, events)
 }
 
 func TestStreamingReasoning(t *testing.T) {
@@ -883,13 +798,7 @@ func TestStreamingReasoning(t *testing.T) {
 		OutputIndex: 0,
 		Item:        &ResponsesOutput{Type: "reasoning"},
 	}, state)
-	require.Len(t, events, 1)
-	assert.Equal(t, "content_block_start", events[0].Type)
-	assert.Equal(t, "thinking", events[0].ContentBlock.Type)
-
-	sse, err := ResponsesAnthropicEventToSSE(events[0])
-	require.NoError(t, err)
-	assert.Contains(t, sse, `"content_block":{"thinking":"","signature":"","type":"thinking"}`)
+	require.Empty(t, events)
 
 	// reasoning text delta
 	events = ResponsesEventToAnthropicEvents(&ResponsesStreamEvent{
@@ -897,7 +806,12 @@ func TestStreamingReasoning(t *testing.T) {
 		OutputIndex: 0,
 		Delta:       "Let me think...",
 	}, state)
-	require.Len(t, events, 1)
+	require.Len(t, events, 2)
+	assert.Equal(t, "thinking", events[0].ContentBlock.Type)
+	sse, err := ResponsesAnthropicEventToSSE(events[0])
+	require.NoError(t, err)
+	assert.Contains(t, sse, `"content_block":{"thinking":"","signature":"","type":"thinking"}`)
+	events = events[1:]
 	assert.Equal(t, "content_block_delta", events[0].Type)
 	assert.Equal(t, "thinking_delta", events[0].Delta.Type)
 	assert.Equal(t, "Let me think...", events[0].Delta.Thinking)
@@ -991,7 +905,7 @@ func TestFinalizeStream_AbnormalTermination(t *testing.T) {
 	assert.Equal(t, "message_stop", events[2].Type)
 }
 
-func TestFinalizeStream_ToolCallAbnormalTerminationKeepsToolUseStopReason(t *testing.T) {
+func TestFinalizeStream_ToolCallAbnormalTerminationDoesNotExecute(t *testing.T) {
 	state := NewResponsesEventToAnthropicState()
 
 	ResponsesEventToAnthropicEvents(&ResponsesStreamEvent{
@@ -1005,11 +919,10 @@ func TestFinalizeStream_ToolCallAbnormalTerminationKeepsToolUseStopReason(t *tes
 	}, state)
 
 	events := FinalizeResponsesAnthropicStream(state)
-	require.Len(t, events, 3)
-	assert.Equal(t, "content_block_stop", events[0].Type)
-	assert.Equal(t, "message_delta", events[1].Type)
-	assert.Equal(t, "tool_use", events[1].Delta.StopReason)
-	assert.Equal(t, "message_stop", events[2].Type)
+	require.Len(t, events, 2)
+	assert.Equal(t, "message_delta", events[0].Type)
+	assert.Equal(t, "end_turn", events[0].Delta.StopReason)
+	assert.Equal(t, "message_stop", events[1].Type)
 }
 
 func TestStreamingEmptyResponse(t *testing.T) {
