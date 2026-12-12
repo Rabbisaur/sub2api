@@ -895,7 +895,7 @@ func resToAnthDrain(state *ResponsesEventToAnthropicState) []AnthropicStreamEven
 					if part.digest == nil {
 						part.digest = sha256.New()
 					}
-					part.digest.Write([]byte(text))
+					_, _ = part.digest.Write([]byte(text))
 					state.pendingBytes -= len(text)
 					part.text = ""
 					part.buffer = nil
@@ -1191,7 +1191,7 @@ func resToAnthFinishPending(state *ResponsesEventToAnthropicState, completed boo
 					item.complete = item.name != ""
 				case "custom_tool_call":
 					item.complete = item.argsDone && item.name != "" &&
-						!(state.XAIServerSideSearch && IsServerSideSearchCall(item.kind, item.callID))
+						(!state.XAIServerSideSearch || !IsServerSideSearchCall(item.kind, item.callID))
 				}
 			}
 			item.closed = true
