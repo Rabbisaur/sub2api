@@ -1,0 +1,149 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Sub2api token attribution v1",
+  "oneOf": [{ "$ref": "#/$defs/record" }, { "$ref": "#/$defs/exportRow" }],
+  "$defs": {
+    "noSecret": {
+      "not": {
+        "type": "string",
+        "pattern": "(^|[^A-Za-z0-9])[sS][kK]-|[gG][hH][pPoOsS]_|[gG][iI][tT][hH][uU][bB]_[pP][aA][tT]_|[xX][oO][xX][bBpP]-|eyJ|AIza|AKIA"
+      }
+    },
+    "label": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$",
+      "$ref": "#/$defs/noSecret"
+    },
+    "bindingName": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._-]{1,64}$",
+      "$ref": "#/$defs/noSecret"
+    },
+    "trust": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["machine", "project", "session", "caller"],
+      "properties": {
+        "machine": { "enum": ["key_bound", "conflict", "asserted", "missing"] },
+        "project": { "enum": ["asserted", "missing"] },
+        "session": { "enum": ["asserted", "client_header", "missing"] },
+        "caller": { "enum": ["allowlisted", "conflict", "asserted", "missing"] }
+      }
+    },
+    "someLabels": {
+      "anyOf": [{ "required": ["machine"] }, { "required": ["project"] }, { "required": ["session"] }, { "required": ["caller"] }]
+    },
+    "allLabels": { "required": ["machine", "project", "session", "caller"] },
+    "record": {
+      "type": "object",
+      "required": ["v", "state"],
+      "additionalProperties": false,
+      "properties": {
+        "v": { "const": 1 },
+        "state": { "enum": ["unavailable", "invalid", "unlabelled", "partial", "complete"] },
+        "machine": { "type": "string" },
+        "project": { "$ref": "#/$defs/label" },
+        "session": { "$ref": "#/$defs/label" },
+        "caller": { "$ref": "#/$defs/label" },
+        "claimed_machine": { "$ref": "#/$defs/label" },
+        "trust": { "$ref": "#/$defs/trust" },
+        "reason": { "type": "string" }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "state": { "const": "unavailable" } } },
+          "then": {
+            "required": ["reason"],
+            "properties": { "reason": { "enum": ["batch_image", "live_finalisation", "missing_request_context", "writer_unspecified", "unreadable_record"] } }
+          },
+          "else": { "required": ["trust"] }
+        },
+        {
+          "if": { "properties": { "state": { "not": { "enum": ["unavailable", "invalid"] } } } },
+          "then": { "properties": { "reason": false } }
+        },
+        {
+          "if": { "required": ["trust"], "properties": { "trust": { "properties": { "machine": { "const": "conflict" } } } } },
+          "then": { "required": ["claimed_machine"] },
+          "else": { "properties": { "claimed_machine": false } }
+        },
+        {
+          "if": { "required": ["trust"], "properties": { "trust": { "properties": { "machine": { "enum": ["key_bound", "conflict"] } } } } },
+          "then": { "properties": { "machine": { "$ref": "#/$defs/bindingName" } } },
+          "else": { "properties": { "machine": { "$ref": "#/$defs/label" } } }
+        },
+        {
+          "if": { "required": ["machine"] },
+          "then": { "properties": { "trust": { "properties": { "machine": { "not": { "const": "missing" } } } } } },
+          "else": { "properties": { "trust": { "properties": { "machine": { "const": "missing" } } } } }
+        },
+        {
+          "if": { "required": ["project"] },
+          "then": { "properties": { "trust": { "properties": { "project": { "not": { "const": "missing" } } } } } },
+          "else": { "properties": { "trust": { "properties": { "project": { "const": "missing" } } } } }
+        },
+        {
+          "if": { "required": ["session"] },
+          "then": { "properties": { "trust": { "properties": { "session": { "not": { "const": "missing" } } } } } },
+          "else": { "properties": { "trust": { "properties": { "session": { "const": "missing" } } } } }
+        },
+        {
+          "if": { "required": ["caller"] },
+          "then": { "properties": { "trust": { "properties": { "caller": { "not": { "const": "missing" } } } } } },
+          "else": { "properties": { "trust": { "properties": { "caller": { "const": "missing" } } } } }
+        },
+        {
+          "if": { "properties": { "state": { "const": "complete" } } },
+          "then": { "$ref": "#/$defs/allLabels" }
+        },
+        {
+          "if": { "properties": { "state": { "const": "partial" } } },
+          "then": { "$ref": "#/$defs/someLabels", "not": { "$ref": "#/$defs/allLabels" } }
+        },
+        {
+          "if": { "properties": { "state": { "enum": ["unlabelled", "unavailable"] } } },
+          "then": { "not": { "$ref": "#/$defs/someLabels" } }
+        },
+        {
+          "if": { "properties": { "state": { "const": "invalid" } } },
+          "then": {
+            "required": ["reason"],
+            "properties": {
+              "reason": { "enum": ["multiple_headers", "header_too_long", "invalid_pair", "invalid_value", "invalid_version"] },
+              "caller": false, "project": false, "session": false, "claimed_machine": false,
+              "trust": { "properties": { "machine": { "enum": ["missing", "key_bound"] } } }
+            }
+          }
+        }
+      ]
+    },
+    "historicGap": { "const": { "state": "historic_gap" } },
+    "count": { "type": "integer", "minimum": 0 },
+    "exportRow": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "usage_id", "api_key_id", "request_id", "created_at", "model", "requested_model", "upstream_model",
+        "input_tokens", "output_tokens", "cache_creation_tokens", "cache_read_tokens",
+        "total_cost", "actual_cost", "billing_type", "attribution"
+      ],
+      "properties": {
+        "usage_id": { "$ref": "#/$defs/count" },
+        "api_key_id": { "$ref": "#/$defs/count" },
+        "request_id": { "type": ["string", "null"], "$ref": "#/$defs/noSecret" },
+        "created_at": { "type": "string", "format": "date-time" },
+        "model": { "type": "string", "$ref": "#/$defs/noSecret" },
+        "requested_model": { "type": "string", "$ref": "#/$defs/noSecret" },
+        "upstream_model": { "type": "string", "$ref": "#/$defs/noSecret" },
+        "input_tokens": { "$ref": "#/$defs/count" },
+        "output_tokens": { "$ref": "#/$defs/count" },
+        "cache_creation_tokens": { "$ref": "#/$defs/count" },
+        "cache_read_tokens": { "$ref": "#/$defs/count" },
+        "total_cost": { "type": "number" },
+        "actual_cost": { "type": "number" },
+        "billing_type": { "type": "integer" },
+        "attribution": { "oneOf": [{ "$ref": "#/$defs/record" }, { "$ref": "#/$defs/historicGap" }] }
+      }
+    }
+  }
+}
