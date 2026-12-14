@@ -146,12 +146,8 @@ func convertAnthropicToolChoiceToResponses(raw json.RawMessage) (json.RawMessage
 	}
 }
 
-// convertAnthropicToResponsesInput builds the Responses API input items array
+// convertAnthropicToResponsesInputWithReplayPolicy builds the Responses API input items array
 // from the Anthropic system field and message list.
-func convertAnthropicToResponsesInput(system json.RawMessage, msgs []AnthropicMessage) ([]ResponsesInputItem, error) {
-	return convertAnthropicToResponsesInputWithReplayPolicy(system, msgs, ResponsesReplayPolicy{})
-}
-
 func convertAnthropicToResponsesInputWithReplayPolicy(system json.RawMessage, msgs []AnthropicMessage, policy ResponsesReplayPolicy) ([]ResponsesInputItem, error) {
 	var out []ResponsesInputItem
 
@@ -211,12 +207,8 @@ func isAnthropicBillingHeaderText(text string) bool {
 	return strings.HasPrefix(text, "x-anthropic-billing-header: ")
 }
 
-// anthropicMsgToResponsesItems converts a single Anthropic message into one
+// anthropicMsgToResponsesItemsWithReplayPolicy converts a single Anthropic message into one
 // or more Responses API input items.
-func anthropicMsgToResponsesItems(m AnthropicMessage) ([]ResponsesInputItem, error) {
-	return anthropicMsgToResponsesItemsWithReplayPolicy(m, ResponsesReplayPolicy{})
-}
-
 func anthropicMsgToResponsesItemsWithReplayPolicy(m AnthropicMessage, policy ResponsesReplayPolicy) ([]ResponsesInputItem, error) {
 	switch m.Role {
 	case "user":
@@ -305,16 +297,12 @@ func anthropicUserToResponses(raw json.RawMessage) ([]ResponsesInputItem, error)
 	return out, nil
 }
 
-// anthropicAssistantToResponses handles an Anthropic assistant message.
+// anthropicAssistantToResponsesWithReplayPolicy handles an Anthropic assistant message.
 // Text content → assistant message with output_text parts.
 // tool_use blocks → function_call items.
 // thinking blocks with an accepted signature → reasoning items
 // (encrypted_content) so multi-turn prompt cache can reuse prior prefixes.
 // thinking without signature remains ignored (not accepted as plain text input).
-func anthropicAssistantToResponses(raw json.RawMessage) ([]ResponsesInputItem, error) {
-	return anthropicAssistantToResponsesWithReplayPolicy(raw, ResponsesReplayPolicy{})
-}
-
 func anthropicAssistantToResponsesWithReplayPolicy(raw json.RawMessage, policy ResponsesReplayPolicy) ([]ResponsesInputItem, error) {
 	items, err := anthropicAssistantToResponsesItems(raw, policy)
 	if err != nil {
