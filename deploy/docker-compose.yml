@@ -19,6 +19,8 @@ services:
     image: weishaw/sub2api:latest
     container_name: sub2api
     restart: unless-stopped
+    # Must exceed server.shutdown_timeout plus 10 s cleanup.
+    stop_grace_period: 45s
     security_opt:
       - no-new-privileges:true
     ulimits:

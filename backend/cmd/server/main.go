@@ -184,7 +184,7 @@ func runMainServer() {
 
 	log.Println("Shutting down server...")
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout(cfg))
 	defer cancel()
 
 	if err := app.Server.Shutdown(ctx); err != nil {
@@ -192,4 +192,11 @@ func runMainServer() {
 	}
 
 	log.Println("Server exited")
+}
+
+func shutdownTimeout(cfg *config.Config) time.Duration {
+	if cfg.Server.ShutdownTimeout <= 0 {
+		return 30 * time.Second
+	}
+	return time.Duration(cfg.Server.ShutdownTimeout) * time.Second
 }

@@ -2879,3 +2879,31 @@ func TestLoadSimpleModeAutoCreateDefaultGroups(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadServerShutdownTimeout(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		env     string
+		want    int
+		wantErr bool
+	}{
+		{name: "default", want: 30},
+		{name: "below minimum", env: "0", wantErr: true},
+		{name: "minimum", env: "1", want: 1},
+		{name: "maximum", env: "600", want: 600},
+		{name: "above maximum", env: "601", wantErr: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			resetViperWithJWTSecret(t)
+			t.Setenv("SERVER_SHUTDOWN_TIMEOUT", tt.env)
+
+			cfg, err := LoadForBootstrap()
+			if tt.wantErr {
+				require.EqualError(t, err, "validate config error: server.shutdown_timeout must be between 1 and 600 seconds")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tt.want, cfg.Server.ShutdownTimeout)
+		})
+	}
+}

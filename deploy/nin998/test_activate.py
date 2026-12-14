@@ -36,7 +36,7 @@ PROBE = ['exec', 'sub2api', 'cat', '/proc/net/tcp', '/proc/net/tcp6']
 STAGE = '/app/sub2api.new'
 RM = ['exec', 'sub2api', 'rm', '-f', STAGE]
 MV = ['exec', 'sub2api', 'mv', '-f', STAGE, '/app/sub2api']
-RESTART = ['restart', 'sub2api']
+RESTART = ['restart', '-t', '45', 'sub2api']
 
 FAKE = r'''import json, os, sys, time
 a = sys.argv[1:]
@@ -74,7 +74,7 @@ if a[:3] == ['exec', 'sub2api', 'sha256sum']:
     src = {'/app/sub2api': live, '/app/sub2api.new': staged}[a[3]]
     if src == live and os.environ['CRASH_LOOP'] == '1':
         with open('calls') as f:
-            if ['restart', 'sub2api'] in map(json.loads, f):
+            if ['restart', '-t', '45', 'sub2api'] in map(json.loads, f):
                 sys.exit(1)
     print(hashlib.sha256(src.read_bytes()).hexdigest(), a[3])
 elif op == 'cp' and a[2] == 'sub2api:/app/sub2api.new':
