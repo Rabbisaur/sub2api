@@ -36,7 +36,7 @@ PROBE = ['exec', 'sub2api', 'cat', '/proc/net/tcp', '/proc/net/tcp6']
 STAGE = '/app/sub2api.new'
 RM = ['exec', 'sub2api', 'rm', '-f', STAGE]
 MV = ['exec', 'sub2api', 'mv', '-f', STAGE, '/app/sub2api']
-RESTART = ['restart', 'sub2api']
+RESTART = ['restart', '-t', '45', 'sub2api']
 
 FAKE = r'''import json, os, sys, time
 a = sys.argv[1:]
@@ -74,7 +74,7 @@ if a[:3] == ['exec', 'sub2api', 'sha256sum']:
     src = {'/app/sub2api': live, '/app/sub2api.new': staged}[a[3]]
     if src == live and os.environ['CRASH_LOOP'] == '1':
         with open('calls') as f:
-            if ['restart', 'sub2api'] in map(json.loads, f):
+            if ['restart', '-t', '45', 'sub2api'] in map(json.loads, f):
                 sys.exit(1)
     print(hashlib.sha256(src.read_bytes()).hexdigest(), a[3])
 elif op == 'cp' and a[2] == 'sub2api:/app/sub2api.new':
@@ -323,3 +323,31 @@ def test_direct_file_refusal(run):
 def test_no_bypass():
     params = re.search(r'(?ims)^param\s*\((.*?)\)\s*\n\s*\$', SCRIPT.read_text())[1]
     assert not re.search(r'\$\w*(force|skip|bypass)\w*', params, re.I)
+
+
+def test_grace_period_covers_default_shutdown_drain():
+    root = Path(__file__).resolve().parents[2]
+    config = root / 'backend/internal/config/config.go'
+    defaults = re.findall(r'viper\.SetDefault\("server\.shutdown_timeout",\s*(\d+)\)',
+                          config.read_text(encoding='utf-8'))
+    assert len(defaults) == 1, f'{config.name}: expected one shutdown_timeout default'
+    minimum = int(defaults[0]) + 15  # 10 s cleanup + 5 s margin
+
+    for name in ('docker-compose.yml', 'docker-compose.dev.yml',
+                 'docker-compose.local.yml', 'docker-compose.standalone.yml'):
+        text = (root / 'deploy' / name).read_text(encoding='utf-8')
+        service = re.search(r'(?ms)^  sub2api:[ \t]*\n(.*?)(?=^ {0,2}[^ \t\n#]|\Z)', text)
+        assert service, f'{name}: missing sub2api service'
+        block = service[1]
+        assert len(re.findall(r'(?m)^    stop_grace_period:', block)) == 1, (
+            f'{name}: expected one stop_grace_period for sub2api')
+        grace = re.search(r'(?m)^    restart:[^\n]*\n(?:[ \t]*#[^\n]*\n)*'
+                          r'^    stop_grace_period:[ \t]*(\d+)s[ \t]*$', block)
+        assert grace, f'{name}: expected stop_grace_period in seconds after sub2api restart'
+        assert int(grace[1]) >= minimum, f'{name}: {grace[1]} s < required {minimum} s'
+
+    script = root / 'deploy/nin998/activate.ps1'
+    timeouts = re.findall(r'(?m)^[^#\n]*\bInvoke-Docker[ \t]+restart[ \t]+-t[ \t]+(\d+)\b',
+                          script.read_text(encoding='utf-8'))
+    assert len(timeouts) == 1, f'{script.name}: expected one Invoke-Docker restart timeout'
+    assert int(timeouts[0]) >= minimum, f'{script.name}: {timeouts[0]} s < required {minimum} s'

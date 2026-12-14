@@ -30,6 +30,13 @@ server:
   # Maximum time to receive complete request headers. Does not limit response streams.
   # 完整读取请求头的最大时间；不限制响应流持续时间。
   read_header_timeout: 10
+  # Maximum time to drain in-flight requests during graceful shutdown (1-600 s; env: SERVER_SHUTDOWN_TIMEOUT).
+  # 优雅关闭时等待进行中的请求完成的最长时间（1-600 秒；环境变量：SERVER_SHUTDOWN_TIMEOUT）。
+  # Container stop grace period must be >= shutdown_timeout + 10 s cleanup + 5 s margin.
+  # 容器停止宽限期必须 >= shutdown_timeout + 10 秒清理时间 + 5 秒余量。
+  # If you raise shutdown_timeout, raise stop_grace_period in the Compose file and -t in deploy/nin998/activate.ps1 to match.
+  # 若调高 shutdown_timeout，请相应调高 Compose 文件中的 stop_grace_period 和 deploy/nin998/activate.ps1 中的 -t。
+  shutdown_timeout: 30
   # Request header limit in bytes (64 KiB); also bounds the HTTP/2 header list.
   # 请求头上限（字节，默认 64 KiB）；同时约束 HTTP/2 header list。
   max_header_bytes: 65536

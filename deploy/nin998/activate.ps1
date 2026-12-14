@@ -130,7 +130,7 @@ try {
     throw
 }
 Invoke-Docker exec sub2api mv -f /app/sub2api.new /app/sub2api   # never `compose up --force-recreate`: the image is 0.1.178
-try { Invoke-Docker restart sub2api | Out-Null } catch {
+try { Invoke-Docker restart -t 45 sub2api | Out-Null } catch {
     throw "Binary replaced but restart failed: $($_.Exception.Message); the old process may still run. For activation, a rerun will say already active. Restart the container by hand."
 }
 $ok = $false
