@@ -115,7 +115,7 @@ func AnthropicToChatCompletionsRequestWithMinOutputTokens(req *AnthropicRequest,
 }
 
 // anthropicToChatMessages converts the Anthropic system field + message list
-// into Chat Completions messages. It mirrors convertAnthropicToResponsesInput +
+// into Chat Completions messages. It mirrors convertAnthropicToResponsesInputWithReplayPolicy +
 // responsesInputToChatMessages but produces ChatMessage directly.
 func anthropicToChatMessages(system json.RawMessage, msgs []AnthropicMessage) ([]ChatMessage, error) {
 	var messages []ChatMessage
