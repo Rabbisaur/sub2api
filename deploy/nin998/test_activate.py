@@ -97,6 +97,7 @@ if ($env:CRASH_LOOP -eq '1') { function Start-Sleep { param($Seconds) } }
 $script = Get-Command (Join-Path $PSScriptRoot activate.ps1)
 $p = @{}
 if ($env:MODE -eq 'rollback') { $p.Rollback = $true } else { $p.NewSha = $env:NEW_SHA }
+if ($env:FROM_SHA) { $p.FromSha = $env:FROM_SHA }
 foreach ($k in 'QuietTimeoutSec','PollSeconds','ProbeTimeoutSec') {
     if ($script.Parameters.ContainsKey($k)) { $p[$k] = [int][Environment]::GetEnvironmentVariable($k) }
 }
@@ -139,7 +140,8 @@ def run(tmp_path, request, shim):
     ps = system / 'WindowsPowerShell' / 'v1.0'
 
     def invoke(answers=(QUIET,), *, limit=10, probe_limit=10, cycle=False, fail=(), stderr=(),
-               redirect=False, direct=False, lose_shim=False, crash_loop=False, new_sha=hashlib.sha256(NEW).hexdigest()):
+               redirect=False, direct=False, lose_shim=False, crash_loop=False,
+               new_sha=hashlib.sha256(NEW).hexdigest(), from_sha=''):
         bin_dir = shim
         if lose_shim:
             bin_dir = shutil.copytree(shim, p / 'shim')
@@ -151,7 +153,7 @@ def run(tmp_path, request, shim):
                    EXPECTED_SHIM=str(bin_dir / 'docker.cmd'), REDIRECT_SCRIPT=str(int(redirect)),
                    CRASH_LOOP=str(int(crash_loop)), LOSE_SHIM=str(int(lose_shim)),
                    DOCKER_HOST='tcp://127.0.0.1:1', MODE=request.param,
-                   DIRECT_FILE=str(int(direct)), NEW_SHA=new_sha, QuietTimeoutSec=str(limit),
+                   DIRECT_FILE=str(int(direct)), NEW_SHA=new_sha, FROM_SHA=from_sha, QuietTimeoutSec=str(limit),
                    PollSeconds='0', ProbeTimeoutSec=str(probe_limit))
         result = subprocess.run([ps / 'powershell.exe', '-NoProfile', '-NonInteractive',
                                  '-ExecutionPolicy', 'Bypass', '-File', p / 'wrapper.ps1'],
@@ -302,6 +304,37 @@ def test_already_active(run, tmp_path):
     code, output, calls = run()
     assert code == 0 and 'already active' in output, output
     assert calls == [['exec', 'sub2api', 'sha256sum', '/app/sub2api']]
+
+
+@pytest.fixture
+def custom_live_sha(run, tmp_path):
+    custom = b'0.2.28-gptcc binary'
+    (tmp_path / 'live').write_bytes(custom)
+    return hashlib.sha256(custom).hexdigest()
+
+
+def assert_live_refused(result, live_sha):
+    code, output, calls = result
+    expected = hashlib.sha256(STOCK).hexdigest()
+    assert code == 1 and f'live binary {live_sha} is not the expected {expected}; stopping' in output, output
+    assert calls == [['exec', 'sub2api', 'sha256sum', '/app/sub2api']]
+
+
+@pytest.mark.parametrize('run', ['activate'], indirect=True)
+def test_from_sha_missing(run, custom_live_sha):
+    assert_live_refused(run(), custom_live_sha)
+
+
+@pytest.mark.parametrize('run', ['activate'], indirect=True)
+def test_from_sha_matches(run, custom_live_sha):
+    result = run(from_sha=custom_live_sha)
+    success(result)
+    assert 'OK after' in result[1] and result[1].strip().endswith(hashlib.sha256(NEW).hexdigest())
+
+
+@pytest.mark.parametrize('run', ['activate'], indirect=True)
+def test_from_sha_mismatch(run, custom_live_sha):
+    assert_live_refused(run(from_sha='0' * 64), custom_live_sha)
 
 
 @pytest.mark.parametrize('run', ['activate'], indirect=True)

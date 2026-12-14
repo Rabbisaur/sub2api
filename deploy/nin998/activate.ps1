@@ -1,5 +1,6 @@
 # Activate the sub2api 0.2.28 + PR 9376 (GPT-6.3 Astra) + local gptcc patch build in the running container.
-# Run:      powershell -File $HOME\.gptcc\deploy-20261212-v0.2.28-gpt63\activate.ps1 -NewSha <sha256 of sub2api.new>
+# Run:      powershell -File $HOME\.gptcc\deploy-20261212-v0.2.28-gpt63\activate.ps1 -NewSha <sha256 of sub2api.new> [-FromSha <sha>]
+#           For upgrades from a build other than stock 0.2.27, pass its live SHA-256 as -FromSha.
 # Rollback: ... activate.ps1 -Rollback   (binary only; the database dump is pg_backup_pre.dump)
 # Both modes abort on open connections or unknown connection state. Stop the clients,
 # resolve any probe error, and run it again. If -Rollback is refused because the
@@ -14,7 +15,8 @@ param(
     [switch] $Rollback, [string] $NewSha,
     [ValidateRange(1,2147483)][int] $QuietTimeoutSec = 480,
     [ValidateRange(0,2147483)][int] $PollSeconds = 2,
-    [ValidateRange(1,2147483)][int] $ProbeTimeoutSec = 15
+    [ValidateRange(1,2147483)][int] $ProbeTimeoutSec = 15,
+    [ValidatePattern('^([0-9a-f]{64})?$')][string] $FromSha = ''
 )
 $ErrorActionPreference = 'Stop'
 $dir      = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -111,9 +113,14 @@ if ($Rollback) {
     if ((Get-FileHash $new -Algorithm SHA256).Hash.ToLower() -ne $NewSha) { throw "sub2api.new hash mismatch" }
     $live = LiveSha
     if ($live -eq $NewSha) { "already active"; return }
-    if ($live -ne $expected) { throw "live binary $live is not the expected $expected; stopping" }
+    if ($live -ne $expected -and (-not $FromSha -or $live -ne $FromSha.ToLowerInvariant())) {
+        throw "live binary $live is not the expected $expected; stopping"
+    }
     if (-not (Test-Path $dump)) { throw "no database dump at $dump; make it first" }
-    if (-not (Test-Path $backup)) { Invoke-Docker cp sub2api:/app/sub2api ($backup -replace '\\', '/') }
+    if (-not (Test-Path $backup)) {
+        if ($live -ne $expected) { throw "no backup at $backup; copy the stock 0.2.27 binary there first" }
+        Invoke-Docker cp sub2api:/app/sub2api ($backup -replace '\\', '/')
+    }
     if ((Get-FileHash $backup -Algorithm SHA256).Hash.ToLower() -ne $expected) { throw "backup hash mismatch" }
     $src = $new; $want = $NewSha
 }
