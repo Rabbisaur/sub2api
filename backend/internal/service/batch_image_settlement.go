@@ -259,6 +259,7 @@ func (s *BatchImageSettlementService) recordUsageLog(ctx context.Context, job *B
 	upstreamEndpoint := "vertex:batchPredictionJobs"
 	imageSize := "1K"
 	usageLog := &UsageLog{
+		Attribution:           UnavailableAttribution("batch_image"),
 		UserID:                job.UserID,
 		APIKeyID:              *job.APIKeyID,
 		AccountID:             *job.AccountID,
