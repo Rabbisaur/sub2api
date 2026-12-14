@@ -347,7 +347,7 @@ def test_grace_period_covers_default_shutdown_drain():
         assert int(grace[1]) >= minimum, f'{name}: {grace[1]} s < required {minimum} s'
 
     script = root / 'deploy/nin998/activate.ps1'
-    timeouts = re.findall(r'\bInvoke-Docker[ \t]+restart[ \t]+-t[ \t]+(\d+)\b',
+    timeouts = re.findall(r'(?m)^[^#\n]*\bInvoke-Docker[ \t]+restart[ \t]+-t[ \t]+(\d+)\b',
                           script.read_text(encoding='utf-8'))
     assert len(timeouts) == 1, f'{script.name}: expected one Invoke-Docker restart timeout'
     assert int(timeouts[0]) >= minimum, f'{script.name}: {timeouts[0]} s < required {minimum} s'
