@@ -56,8 +56,6 @@ if op in s['fail']:
 if a == ['exec', 'sub2api', 'cat', '/proc/net/tcp', '/proc/net/tcp6']:
     with open('calls') as f:
         i = sum(json.loads(line) == a for line in f) - 1
-    if s['lose_shim'] and i == 5:
-        os.remove(os.environ['EXPECTED_SHIM'])
     answers = s['answers']
     answer = answers[i % len(answers) if s['cycle'] else min(i, len(answers)-1)]
     if answer == 'hang':
@@ -83,6 +81,8 @@ elif a == ['exec', 'sub2api', 'mv', '-f', '/app/sub2api.new', '/app/sub2api']:
     staged.replace(live)
 elif a == ['exec', 'sub2api', 'rm', '-f', '/app/sub2api.new']:
     staged.unlink(missing_ok=True)
+elif a == ['exec', 'sub2api', 'chmod', '755', '/app/sub2api.new'] and s['lose_shim']:
+    os.remove(os.environ['EXPECTED_SHIM'])
 elif op not in ('chown', 'chmod', 'restart'):
     sys.exit(95)
 '''
@@ -181,8 +181,13 @@ def success(result):
     cp = next(i for i, a in enumerate(calls) if a[0] == 'cp')
     assert calls[cp-3:cp] == [PROBE] * 3
     assert calls.count(MV) == calls.count(RESTART) == 1
-    i = calls.index(MV)
-    assert calls[i-3:i+2] == [PROBE] * 3 + [MV, RESTART]
+    assert calls[cp][2] == 'sub2api:' + STAGE
+    assert calls[cp+1:cp+6] == [
+        ['exec', 'sub2api', 'sha256sum', STAGE],
+        ['exec', 'sub2api', 'chown', 'sub2api:sub2api', STAGE],
+        ['exec', 'sub2api', 'chmod', '755', STAGE],
+        MV, RESTART,
+    ]
     return calls
 
 
@@ -228,18 +233,55 @@ def test_quiet(run):
     success(run())
 
 
-@pytest.mark.parametrize('answer,fail', [(BUSY, []), ('bad', []), ('bad', ['rm'])],
-                         ids=['busy', 'unknown', 'cleanup-error'])
+@pytest.mark.parametrize('answer,fail', [(BUSY, []), ('bad', []), (QUIET, ['cat'])],
+                         ids=['busy', 'unknown', 'probe-error'])
 def test_late(run, tmp_path, answer, fail):
     before = (tmp_path / 'live').read_bytes()
-    code, output, calls = run([QUIET] * 3 + [answer], limit=8 if answer == BUSY else 30, fail=fail)
-    assert MV not in calls and RESTART not in calls
-    assert code == 1 and ('connections remain' if answer == BUSY else 'connection state unknown') in output.lower()
-    i = calls.index(['exec', 'sub2api', 'chmod', '755', STAGE])
-    assert calls[i+1:-1] and all(a == PROBE for a in calls[i+1:-1]) and calls[-1] == RM
+    result = run([answer], limit=8 if answer == BUSY else 30, fail=fail)
+    refused(result, 'connections remain' if answer == BUSY else 'connection state unknown')
     assert (tmp_path / 'live').read_bytes() == before
-    if not fail:
-        assert not (tmp_path / 'staged').exists()
+    assert not (tmp_path / 'staged').exists()
+
+
+@pytest.mark.parametrize('answers,options,reason', [
+    ([BUSY], {'limit': 8}, 'connections remain: last count 1'),
+    ([QUIET, QUIET, BUSY], {'limit': 8}, 'connections remain'),
+    (['bad row'], {}, 'connection state unknown: malformed tcp row'),
+    (['hang'], {'probe_limit': 4}, 'connection state unknown: probe timed out'),
+], ids=['busy', 'timeout', 'malformed', 'hung'])
+def test_refusal_leaves_container_untouched(run, answers, options, reason):
+    code, output, calls = run(answers, **options)
+    live_sha = ['exec', 'sub2api', 'sha256sum', '/app/sub2api']
+    assert all(a in (live_sha, PROBE) for a in calls), calls
+    assert PROBE in calls
+    assert code == 1 and reason in output.lower(), output
+
+
+@pytest.mark.parametrize('answers,options', [
+    ([BUSY], {'limit': 8}),
+    ([BUSY, QUIET, QUIET, BUSY], {'limit': 8}),
+    (['bad row'], {}),
+    (['hang'], {'probe_limit': 4}),
+], ids=['busy', 'timeout', 'malformed', 'hung'])
+def test_no_check_after_quiet(run, answers, options):
+    calls = success(run([QUIET] * 3 + answers, **options))
+    assert calls.count(PROBE) == 3
+
+
+def test_staging_only_after_final_check(run):
+    code, output, calls = run()
+    assert code == 0, output
+    last_probe = max(i for i, a in enumerate(calls) if a == PROBE)
+    first_stage = next(i for i, a in enumerate(calls) if a[0] == 'cp' and a[2] == 'sub2api:' + STAGE)
+    assert last_probe < first_stage, calls
+    assert not any(a[0] == 'cp' or a[:3] in (['exec', 'sub2api', 'chown'], ['exec', 'sub2api', 'chmod'])
+                   for a in calls[:last_probe]), calls
+
+
+def test_single_wait_quiet_call():
+    text = re.sub(r'<#.*?#>', '', SCRIPT.read_text(), flags=re.S)
+    calls = re.findall(r'(?im)^[ \t]*(?:&[ \t]+)?Wait-Quiet(?=[ \t;#\n]|$)', text)
+    assert len(calls) == 1, calls
 
 
 def test_recovers(run):
@@ -259,10 +301,21 @@ def test_native_failure(run, op):
     assert any(a[:3] == ['exec', 'sub2api', op] for a in calls)
 
 
+def test_cleanup_error_keeps_original_error(run):
+    code, output, calls = run(fail=['chmod', 'rm'])
+    assert code == 1, output
+    assert MV not in calls
+    assert RESTART not in calls
+    assert 'chmod' in output.lower(), output
+    assert 'rm -f' not in output.lower(), output
+
+
 def test_missing_docker_at_mv(run, tmp_path):
     before = (tmp_path / 'live').read_bytes()
     code, output, calls = run(lose_shim=True)
-    assert calls.count(PROBE) == 6 and calls[-3:] == [PROBE] * 3
+    assert calls.count(PROBE) == 3
+    assert calls[-1] == ['exec', 'sub2api', 'chmod', '755', STAGE]
+    assert MV not in calls
     assert not (tmp_path / 'shim' / 'docker.cmd').exists()
     assert RESTART not in calls and (tmp_path / 'live').read_bytes() == before
     assert code != 0 and 'binary replaced' not in output.lower(), output

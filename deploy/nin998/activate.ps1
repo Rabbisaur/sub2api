@@ -2,6 +2,7 @@
 # Run:      powershell -File $HOME\.gptcc\deploy-20261212-v0.2.28-gpt63\activate.ps1 -NewSha <sha256 of sub2api.new> [-FromSha <sha>]
 #           For upgrades from a build other than stock 0.2.27, pass its live SHA-256 as -FromSha.
 # Rollback: ... activate.ps1 -Rollback   (binary only; the database dump is pg_backup_pre.dump)
+# The connection guard runs once, right before the first container write.
 # Both modes abort on open connections or unknown connection state. Stop the clients,
 # resolve any probe error, and run it again. If -Rollback is refused because the
 # container crash-loops or has no listener, manual recovery is a last resort.
@@ -124,6 +125,7 @@ if ($Rollback) {
     if ((Get-FileHash $backup -Algorithm SHA256).Hash.ToLower() -ne $expected) { throw "backup hash mismatch" }
     $src = $new; $want = $NewSha
 }
+# Staging (docker cp, sha256sum, chown, chmod, mv) runs after this check; the window to the restart is that staging time.
 Wait-Quiet
 try {
     Invoke-Docker cp ($src -replace '\\', '/') sub2api:/app/sub2api.new
@@ -131,7 +133,6 @@ try {
     if ($staged -ne $want) { throw "staged hash $staged != $want" }
     Invoke-Docker exec sub2api chown sub2api:sub2api /app/sub2api.new
     Invoke-Docker exec sub2api chmod 755 /app/sub2api.new
-    Wait-Quiet
 } catch {
     try { Invoke-Docker exec sub2api rm -f /app/sub2api.new } catch { }
     throw
